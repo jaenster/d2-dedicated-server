@@ -28,7 +28,7 @@ pub var pre109 = false;
 const greeting_legacy = [_]u8{ 0xa7, 0x01 };
 const greeting_modern = [_]u8{ 0xaf, 0x00 };
 const Seen = struct { ip: [4]u8 = .{ 0, 0, 0, 0 }, legacy: bool = false };
-var seen: [64]Seen = [_]Seen{.{}} ** 64;
+var seen: [64]Seen = @splat(.{});
 var seen_next: usize = 0;
 var seen_lock: Lock = .{};
 
@@ -96,9 +96,9 @@ pub fn handle(fd: net.Socket, tag: []const u8) void {
 
     // Dial the owning GS (internal address) and replay the rewritten first packet.
     var ipbuf: [16]u8 = undefined;
-    const ipz = std.fmt.bufPrintZ(&ipbuf, "{d}.{d}.{d}.{d}", .{
+    const ipz = std.mem.printSentinel(&ipbuf, "{d}.{d}.{d}.{d}", .{
         route.gs_ip[0], route.gs_ip[1], route.gs_ip[2], route.gs_ip[3],
-    }) catch return;
+    }, 0) catch return;
     const gs = net.connectTcp(ipz, route.gs_port) catch {
         log.line(tag, "game edge: dial GS {s}:{d} failed", .{ ipz, route.gs_port });
         return;

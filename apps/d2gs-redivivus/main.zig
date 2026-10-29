@@ -13,7 +13,7 @@
 //! it; what the realm thread decides comes back through the library's [any thread] calls
 //! (`rd_character_deliver`, `rd_server_post`).
 const std = @import("std");
-const rd = @cImport(@cInclude("redivivus/server.h"));
+const rd = @import("redivivus_server");
 const store = @import("gs_store_posix");
 const health = @import("gs_health_posix");
 const presence_mod = @import("gs_presence");
@@ -77,7 +77,7 @@ fn configure() bool {
     cfg.connections_per_ip = envInt(i32, "D2GS_CONNECTIONS_PER_IP", cfg.connections_per_ip);
     var default_addr: [32]u8 = undefined;
     const advertised = env("D2GS_GS_ADDR") orelse
-        (std.fmt.bufPrint(&default_addr, "127.0.0.1:{d}", .{cfg.port}) catch unreachable);
+        (std.mem.print(&default_addr, "127.0.0.1:{d}", .{cfg.port}) catch unreachable);
     if (!parseRetrying("D2GS_GS_ADDR", advertised, &cfg.public_ip, &cfg.public_port)) return false;
     if (cfg.public_port != cfg.port) {
         // The advertised address only changes what the realm tells clients. A mismatch reads as
@@ -163,7 +163,7 @@ fn nowMs() i64 {
 /// Unbuffered on purpose: a line that matters is the one before a halt, and a buffer loses it.
 fn note(comptime fmt: []const u8, args: anytype) void {
     var buf: [1024]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, fmt, args) catch return;
+    const s = std.mem.print(&buf, fmt, args) catch return;
     _ = std.c.write(2, s.ptr, s.len);
 }
 
@@ -602,8 +602,8 @@ fn realmThread() void {
                 const seq = std.mem.readInt(u32, buf[4..8], .little);
                 if (size > n or size < p.HEADER_LEN) continue;
                 switch (typ) {
-                    @intFromEnum(p.Type.creategame) => onCreateGame(seq, buf[p.HEADER_LEN..size]),
-                    @intFromEnum(p.Type.joingame) => onJoinGame(seq, buf[p.HEADER_LEN..size]),
+                    @backingInt(p.Type.creategame) => onCreateGame(seq, buf[p.HEADER_LEN..size]),
+                    @backingInt(p.Type.joingame) => onJoinGame(seq, buf[p.HEADER_LEN..size]),
                     else => {},
                 }
             }
@@ -969,8 +969,8 @@ pub fn main() u8 {
         t.join();
         var kb: [64]u8 = undefined;
         var ib: [16]u8 = undefined;
-        const key = std.fmt.bufPrint(&kb, "realmd:gs:{x}", .{cfg.gsid}) catch "";
-        const id = std.fmt.bufPrint(&ib, "{x}", .{cfg.gsid}) catch "";
+        const key = std.mem.print(&kb, "realmd:gs:{x}", .{cfg.gsid}) catch "";
+        const id = std.mem.print(&ib, "{x}", .{cfg.gsid}) catch "";
         _ = store.cmd(&.{ "DEL", key });
         _ = store.cmd(&.{ "SREM", "realmd:gs", id });
         if (ring.len() != 0) note("d2gs-redivivus: {d} item(s) never reached the store\n", .{ring.len()});
