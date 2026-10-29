@@ -60,7 +60,7 @@ pub fn setMode(data: []u8, mode: u8) bool {
 pub const Items = struct { count: ?u16, digest: [8]u8 };
 
 pub fn items(data: []const u8) Items {
-    var out = Items{ .count = null, .digest = [_]u8{'0'} ** 8 };
+    var out = Items{ .count = null, .digest = @as([8]u8, @splat('0')) };
     const gf = std.mem.indexOf(u8, data, "gf") orelse return out;
     const sk = std.mem.indexOfPos(u8, data, gf + 2, "if") orelse return out;
     const jm = sk + 32; // the skill section is "if" plus 30 bytes
@@ -68,7 +68,7 @@ pub fn items(data: []const u8) Items {
     out.count = std.mem.readInt(u16, data[jm + 2 ..][0..2], .little);
     var h: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data[jm..], &h, .{});
-    _ = std.fmt.bufPrint(&out.digest, "{x}", .{h[0..4]}) catch {};
+    _ = std.mem.print(&out.digest, "{x}", .{h[0..4]}) catch {};
     return out;
 }
 
@@ -178,7 +178,7 @@ fn oldAttribute(sect: []const u8, stat_id: u16) ?u32 {
 test "attribute reads a 1.08 save's unpacked attributes" {
     // A level-9 sorceress as 1.08 wrote her: version 0x59, mask 0xbfef (no statpts, no gold).
     const hex = "67 66 ef bf 00 0f 00 00 00 3c 00 00 00 19 00 00 00 14 00 00 00 04 00 00 00 00 49 00 00 00 44 00 00 00 65 00 00 00 65 00 00 00 5c 00 00 00 5c 00 00 09 00 00 00 d1 ae 00 00 99 06 00 00 69 66";
-    var save = [_]u8{0} ** 128;
+    var save: [128]u8 = @splat(0);
     save[4] = 0x59;
     var n: usize = 16;
     var it = std.mem.tokenizeScalar(u8, hex, ' ');
@@ -202,7 +202,7 @@ test "the attribute widths agree with libd2's" {
 test "attribute walks the packed list and finds experience" {
     // Build a "gf" section by hand: level(12)=87, experience(13)=1_500_000, then the
     // terminator, packed LSB-first exactly as the game writes it.
-    var save = [_]u8{0} ** 64;
+    var save: [64]u8 = @splat(0);
     @memcpy(save[0..8], "HEADERgf");
     save[4] = 0x60; // a 1.09+ version, so the packed layout applies
     var bit: usize = 0;
@@ -263,7 +263,7 @@ test "setMode never touches expansion or died" {
 }
 
 test "items reads the count and digests the tail" {
-    var save = [_]u8{0} ** 120;
+    var save: [120]u8 = @splat(0);
     @memcpy(save[10..12], "gf");
     @memcpy(save[40..42], "if");
     @memcpy(save[72..74], "JM");

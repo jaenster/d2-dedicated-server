@@ -224,7 +224,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      ZIG_VERSION: "0.16.0"
+      ZIG_VERSION: "0.17.0"
     steps:
       - uses: actions/checkout@v7
       - name: install zig
@@ -417,7 +417,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      ZIG_VERSION: "0.16.0"
+      ZIG_VERSION: "0.17.0"
       D2_MINIMAL_ENGINE_BASE: https://files.typeguru.nl/diablo/minimal
       CLIENTLESS: ${{ github.workspace }}/d2-clientless/zig-out/bin/clientless
     steps:
@@ -440,13 +440,9 @@ jobs:
             || sudo apt-get install -y --no-install-recommends wine wine32:i386
           wine --version
       - name: build the clientless
-        # Pinned: d2-clientless moved to Zig 0.17 (1d890a7, 2026-10-26) and this workflow builds
-        # with 0.16, so its head no longer compiles here. 025be6c is the last commit on 0.16. Move
-        # the pin with the Zig 0.17 move.
         run: |
           git clone https://github.com/jaenster/d2-clientless.git
-          cd d2-clientless && git checkout --detach 025be6ca7389bc8be5a8aeb3d0586305be5a237c
-          zig build -Doptimize=ReleaseSafe
+          cd d2-clientless && zig build -Doptimize=ReleaseSafe
       # The published tree per engine, named by the rows in deploy/e2e-engines.txt so this cannot
       # drift from what the run actually tests.
       - name: fetch the engine trees

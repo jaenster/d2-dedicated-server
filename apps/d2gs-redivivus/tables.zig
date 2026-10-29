@@ -361,15 +361,15 @@ test "the realm moving a character on replaces its older join" {
 
 test "a name that does not fit is refused, not truncated" {
     var j = Joins{};
-    try testing.expect(!j.add(1, "x" ** char_max, "acct", 0));
-    try testing.expect(!j.add(1, "Hero", "a" ** account_max, 0));
+    try testing.expect(!j.add(1, &@as([char_max]u8, @splat('x')), "acct", 0));
+    try testing.expect(!j.add(1, "Hero", &@as([account_max]u8, @splat('a')), 0));
 }
 
 test "a full join table gives up the oldest live entry" {
     var j = Joins{};
     var nb: [8]u8 = undefined;
     for (0..Joins.capacity) |i| {
-        const name = try std.fmt.bufPrint(&nb, "c{d}", .{i});
+        const name = try std.mem.print(&nb, "c{d}", .{i});
         try testing.expect(j.add(1, name, "acct", @intCast(i)));
     }
     try testing.expect(j.add(1, "late", "acct", 100));
