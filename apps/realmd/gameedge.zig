@@ -110,9 +110,11 @@ pub fn handle(fd: net.Socket, tag: []const u8) void {
     // Bidirectional splice: a thread pumps GS→client; this thread pumps client→GS. On
     // either side's EOF the pump shuts BOTH fds down so the partner unblocks and returns.
     var sp = Splice{ .cli = fd, .gs = gs, .strip_greeting = !legacy };
-    const t = std.Thread.spawn(.{}, pump, .{ &sp, gs, fd }) catch return;
-    pump(&sp, fd, gs);
+    sp.up.store(len, .monotonic);
+    const t = std.Thread.spawn(.{}, pump, .{ &sp, gs, fd, tag, "GS->client" }) catch return;
+    pump(&sp, fd, gs, tag, "client->GS");
     t.join();
+    log.line(tag, "game edge: token {d} closed, {d} bytes client->GS, {d} bytes GS->client", .{ token, sp.up.load(.monotonic), sp.down.load(.monotonic) });
 }
 
 /// How many leading bytes of the GS's first output are its 0xAF greeting frame: 2 for 0xAF00, else byte[1]+1 (the
@@ -156,11 +158,19 @@ test "greetingStripLen: the engine's greeting is dropped, its payload kept" {
 
 /// `strip_greeting` is off for a 1.08/1.09 client: that engine sends no 0xAF greeting, its stream
 /// starts with a frame length, which may happen to be 0xaf.
-const Splice = struct { cli: net.Socket, gs: net.Socket, strip_greeting: bool };
+const Splice = struct {
+    cli: net.Socket,
+    gs: net.Socket,
+    strip_greeting: bool,
+    up: std.atomic.Value(usize) = .init(0),
+    down: std.atomic.Value(usize) = .init(0),
+};
 
-fn pump(sp: *Splice, from: net.Socket, to: net.Socket) void {
+fn pump(sp: *Splice, from: net.Socket, to: net.Socket, tag: []const u8, dir: []const u8) void {
     var buf: [16384]u8 = undefined;
     var first = from == sp.gs and sp.strip_greeting; // the engine's greeting leads its first output only
+    const counter = if (from == sp.cli) &sp.up else &sp.down;
+    var chunks: usize = 0;
     while (true) {
         const n = net.readSome(from, &buf);
         if (n == 0) break;
@@ -170,6 +180,12 @@ fn pump(sp: *Splice, from: net.Socket, to: net.Socket) void {
             off = greetingStripLen(buf[0..n]);
         }
         if (off < n and !net.writeAll(to, buf[off..n])) break;
+        // The first few chunks each way are logged (opcode and length): what a join looks like on the wire.
+        if (chunks < 8) {
+            chunks += 1;
+            log.line(tag, "game edge: {s} chunk {d}: {d} bytes, first byte 0x{x:0>2}", .{ dir, chunks, n, buf[0] });
+        }
+        _ = counter.fetchAdd(n, .monotonic);
     }
     net.shutdownSocket(sp.cli);
     net.shutdownSocket(sp.gs);
