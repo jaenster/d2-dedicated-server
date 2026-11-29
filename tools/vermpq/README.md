@@ -40,5 +40,16 @@ interchangeable). Also untracked: the built `ver-IX86-1.dll`, `*.signed.dll`, an
 
 Needs `osslsigncode` and StormLib (`brew install osslsigncode stormlib`).
 
+## Pre-1.09 clients (`IX86ver1.mpq`)
+
+Clients before 1.09 version through `SID_STARTVERSIONING` and download
+`IX86ver1.mpq` instead, which carries `IX86ver1.dll` (the classic CheckRevision
+ABI, `tools/ver-ix86/checkrev_legacy.zig`). Their Storm reads only MPQ v1 and
+has no zlib, and they check the weak MPQ signature but not Authenticode:
+
+```
+./build-legacy.sh [/path/to/datadir] # build DLL -> pack (--legacy) -> deploy
+```
+
 > If you don't need an unmodified client, skip all of this: launch the client
 > with `--bypass-checkrev` and realmd never has to serve a valid MPQ.

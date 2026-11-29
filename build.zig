@@ -666,6 +666,20 @@ pub fn build(b: *std.Build) void {
     checkrev.root_module.addObjectFile(b.path("tools/ver-ix86/checkrev.def"));
     b.installArtifact(checkrev);
 
+    // IX86ver1.dll — the same idea for pre-1.09 clients, which version through
+    // SID_STARTVERSIONING and the classic CheckRevision ABI. Packed into IX86ver1.mpq.
+    const checkrev_legacy = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "IX86ver1",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/ver-ix86/checkrev_legacy.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    checkrev_legacy.root_module.addObjectFile(b.path("tools/ver-ix86/checkrev_legacy.def"));
+    b.installArtifact(checkrev_legacy);
+
     // e2e — clientless wire-protocol test harness (pure Zig, no wine/Game.exe).
     // Builds realmd first, then `zig build e2e` builds AND runs the harness; it
     // auto-starts its own realmd child (REALMD_BIN, health 18080) and runs the

@@ -1,10 +1,14 @@
 //! make_vermpq — build a version-check MPQ for realmd to serve over BNFTP.
-//!   make_vermpq <out.mpq> <local-dll> <archive-name>
+//!   make_vermpq [--legacy] <out.mpq> <local-dll> <archive-name>
 //!
 //! Adds the Authenticode-signed CheckRevision DLL under the name the client extracts
 //! (<mpq-basename>.dll), then applies the Blizzard WEAK signature (StormLib's factored key)
 //! so SFILE_VerifyFileSignature accepts it. See ../../apps/realmd/assets/README.md. Links
 //! StormLib (C); built by build.sh via `zig build-exe`.
+//!
+//! --legacy builds the IX86ver1.mpq a pre-1.09 client downloads: Storm 1.08 reads only MPQ v1
+//! and has no zlib, so the DLL goes in uncompressed and there is no (listfile)/(attributes).
+//! The weak signature is still checked and still applied.
 const std = @import("std");
 
 // StormLib C ABI
@@ -30,14 +34,17 @@ fn die(comptime msg: []const u8) u8 {
 }
 
 fn usage() u8 {
-    std.debug.print("usage: make_vermpq <out.mpq> <local-dll> <archive-name>\n", .{});
+    std.debug.print("usage: make_vermpq [--legacy] <out.mpq> <local-dll> <archive-name>\n", .{});
     return 2;
 }
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     var it = std.process.Args.Iterator.init(init.args);
     _ = it.next(); // program name
-    const out = it.next() orelse return usage();
+    var first = it.next() orelse return usage();
+    const legacy = std.mem.eql(u8, first, "--legacy");
+    if (legacy) first = it.next() orelse return usage();
+    const out = first;
     const dll = it.next() orelse return usage();
     const arcname = it.next() orelse return usage();
     if (it.next() != null) return usage(); // too many args
@@ -45,9 +52,12 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     _ = remove(out.ptr); // overwrite if it exists
 
     var mpq: HANDLE = null;
-    if (SFileCreateArchive(out.ptr, MPQ_CREATE_LISTFILE | MPQ_CREATE_ATTRIBUTES, 16, &mpq) == 0)
+    const create_flags: DWORD = if (legacy) 0 else MPQ_CREATE_LISTFILE | MPQ_CREATE_ATTRIBUTES;
+    if (SFileCreateArchive(out.ptr, create_flags, 16, &mpq) == 0)
         return die("SFileCreateArchive failed");
-    if (SFileAddFileEx(mpq, dll.ptr, arcname.ptr, MPQ_FILE_COMPRESS, MPQ_COMPRESSION_ZLIB, MPQ_COMPRESSION_ZLIB) == 0) {
+    const add_flags: DWORD = if (legacy) 0 else MPQ_FILE_COMPRESS;
+    const compression: DWORD = if (legacy) 0 else MPQ_COMPRESSION_ZLIB;
+    if (SFileAddFileEx(mpq, dll.ptr, arcname.ptr, add_flags, compression, compression) == 0) {
         _ = SFileCloseArchive(mpq);
         return die("SFileAddFileEx failed");
     }
