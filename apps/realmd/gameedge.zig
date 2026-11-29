@@ -12,6 +12,8 @@ const log = @import("realm_infra").log;
 const store = @import("store.zig");
 
 const GAMELOGON_ID: u8 = 0x68;
+// Pre-1.09 clients (1.08) send the same layout under 0x65; the token sits at the same offset.
+const GAMELOGON_LEGACY_ID: u8 = 0x65;
 // Raw-wire layout: nId(u8,=0x68) ++ nGameHash(u32) ++ nGameToken(u16) ++ ... → token@5.
 const TOKEN_OFFSET: usize = 5;
 const MIN_LOGON_BYTES: usize = TOKEN_OFFSET + 2;
@@ -32,8 +34,8 @@ pub fn handle(fd: net.Socket, tag: []const u8) void {
         if (n == 0) return;
         len += n;
     }
-    if (buf[0] != GAMELOGON_ID) {
-        log.line(tag, "game edge: first byte 0x{x:0>2} != GAMELOGON (0x68), dropping", .{buf[0]});
+    if (buf[0] != GAMELOGON_ID and buf[0] != GAMELOGON_LEGACY_ID) {
+        log.line(tag, "game edge: first byte 0x{x:0>2} != GAMELOGON (0x68), dropping ({d} bytes: {x})", .{ buf[0], len, buf[0..@min(len, 64)] });
         return;
     }
     const token = std.mem.readInt(u16, buf[TOKEN_OFFSET..][0..2], .little);
