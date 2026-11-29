@@ -1020,6 +1020,20 @@ fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
     return true;
 }
 
+var boot_announced = false;
+
+fn announceBoot() bool {
+    var ai = std.mem.zeroes(proto.AddrInfo);
+    ai.h = proto.header(.addrinfo, @sizeOf(proto.AddrInfo), 0);
+    ai.maxgame = max_games;
+    ai.gsid = gsid;
+    ai.ip = public_ip;
+    ai.port = public_port;
+    const ok = store.pushEvent(std.mem.asBytes(&ai), event_cap, event_ttl_s);
+    if (ok) say("d2host: announced start to the realm (its stale games expire)");
+    return ok;
+}
+
 fn closeGame(ecx: usize, edx: usize) callconv(.c) usize {
     _ = edx;
     const gid: u32 = @truncate(ecx);
@@ -1989,6 +2003,10 @@ fn createGame(comptime version: d2version.Version, d2game: HMODULE) !void {
                 // one no game can be routed to, and saying so is the whole difference between
                 // this and a TCP probe.
                 health.published = store.putHeartbeat(gsid, public_ip, public_port, max_games, live_games, live_games >= max_games, 90, gs_labels);
+                // Once, as soon as the store answers: a server that just started hosts nothing, so
+                // the realm expires every game record still naming this gsid (ADDRINFO). Without it
+                // games from before a restart stay listed for hours and nobody can join them.
+                if (health.published and !boot_announced) boot_announced = announceBoot();
             }
         }
         // The stack pointer across the network pump. A callback whose declared arity does not match
