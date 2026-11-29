@@ -46,11 +46,18 @@ const greeting_legacy = [_]u8{ 0xa7, 0x01 };
 const greeting_modern = [_]u8{ 0xaf, 0x00 };
 
 pub fn noteClient(ip: [4]u8, engine: []const u8) void {
-    if (engine.len == 0 or std.mem.eql(u8, &ip, &[_]u8{ 0, 0, 0, 0 })) return;
-    const legacy = std.mem.eql(u8, engine, "1.07") or std.mem.eql(u8, engine, "1.08");
-    const g: []const u8 = if (legacy) &greeting_legacy else &greeting_modern;
+    if (std.mem.eql(u8, &ip, &[_]u8{ 0, 0, 0, 0 })) return;
     seen_lock.lock();
     defer seen_lock.unlock();
+    if (engine.len == 0) {
+        // Engine unknown: forget the address, so it gets the configured greeting again.
+        for (&seen) |*e| if (std.mem.eql(u8, &e.ip, &ip)) {
+            e.* = .{};
+        };
+        return;
+    }
+    const legacy = std.mem.eql(u8, engine, "1.07") or std.mem.eql(u8, engine, "1.08");
+    const g: []const u8 = if (legacy) &greeting_legacy else &greeting_modern;
     for (&seen) |*e| if (std.mem.eql(u8, &e.ip, &ip)) {
         e.greeting = g;
         return;
