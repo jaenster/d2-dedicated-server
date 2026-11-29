@@ -34,6 +34,7 @@ extern "c" fn accept(fd: c_int, addr: ?*anyopaque, len: ?*c_uint) c_int;
 extern "c" fn getsockname(fd: c_int, addr: *anyopaque, len: *c_uint) c_int;
 extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: c_uint) c_int;
 const cclose = @extern(*const fn (c_int) callconv(.c) c_int, .{ .name = "close" });
+const cshutdown = @extern(*const fn (c_int, c_int) callconv(.c) c_int, .{ .name = "shutdown" });
 
 fn envOr(name: [*:0]const u8, default: [:0]const u8) [:0]const u8 {
     if (getenv(name)) |v| return std.mem.span(v);
@@ -3189,7 +3190,11 @@ const EchoServer = struct {
     }
 
     fn stop(self: *EchoServer) void {
-        if (self.listen_fd >= 0) _ = cclose(self.listen_fd);
+        // close() alone does not wake an accept() blocked in another thread on Linux; shutdown does.
+        if (self.listen_fd >= 0) {
+            _ = cshutdown(self.listen_fd, 2); // SHUT_RDWR
+            _ = cclose(self.listen_fd);
+        }
         if (self.thread) |t| t.join();
         self.thread = null;
     }
