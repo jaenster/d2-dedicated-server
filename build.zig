@@ -224,6 +224,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/mpqcat/main.zig"),
             .target = b.graph.host,
             .optimize = optimize,
+            // main.zig declares its file calls as extern "c", like d2patch.
+            .link_libc = true,
         }),
     });
     mpqcat.root_module.addImport("libd2", libd2);
@@ -254,6 +256,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/d2patch/main.zig"),
             .target = b.graph.host,
             .optimize = optimize,
+            // main.zig declares open/read/write/close as extern "c".
+            .link_libc = true,
         }),
     });
     b.installArtifact(d2patch);
