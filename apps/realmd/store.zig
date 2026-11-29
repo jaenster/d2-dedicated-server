@@ -531,6 +531,10 @@ pub fn removeGameById(gameid: u32) void {
     redis.removeGameById(gameid);
 }
 
+pub fn removeGameByName(name: []const u8) bool {
+    return redis.removeGameByName(name);
+}
+
 pub fn expireGamesByGs(gsid: u32) void {
     redis.expireGamesByGs(gsid);
 }

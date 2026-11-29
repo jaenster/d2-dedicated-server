@@ -371,6 +371,7 @@ pub const State = struct {
 
     /// Mark a game not-in-use by name (admin close). Returns true if one was found.
     pub fn closeGameByName(st: *State, name: []const u8) bool {
+        if (shared) return store.removeGameByName(name); // the games live in the shared store
         var kb: [max_key]u8 = undefined;
         const name_folded = foldName(name, &kb);
         st.lock.lock();
