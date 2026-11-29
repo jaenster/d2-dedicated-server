@@ -118,6 +118,13 @@ const SID_CLIENTID2 = 0x1e; // client registration
 const SID_LEAVEGAME = 0x1f; // left a game (notify)
 const SID_DISPLAYAD = 0x21; // ad displayed (notify)
 const SID_LOGONRESPONSE = 0x29; // legacy logon
+// The logon flow before 1.09 (SID_AUTH_INFO arrived with it): a pre-1.09 client sends
+// CLIENTID2, waits for LOGONCHALLENGEEX, then versions with 0x06/0x07, sends its key with
+// CDKEY2 and logs on with LOGONRESPONSE. Without these replies it hangs on "accessing account".
+const SID_LOGONCHALLENGEEX = 0x1d; // S->C after CLIENTID: udp token + server token
+const SID_CREATEACCOUNT = 0x2a; // legacy account creation
+const SID_CDKEY = 0x30; // legacy cd-key (plain)
+const SID_CDKEY2 = 0x36; // legacy cd-key (hashed)
 const SID_CHANGEPASSWORD = 0x31; // change account password
 const SID_QUERYADURL = 0x41; // ask for an ad URL
 const SID_CDKEY3 = 0x42; // legacy cd-key auth
@@ -148,6 +155,7 @@ fn allowedBeforeLogon(id: u8) bool {
         SID_AUTHACCOUNTLOGON, SID_CREATEACCOUNT2, SID_CHANGEPASSWORD, SID_RESETPASSWORD,
         SID_GETFILETIME, SID_NETGAMEPORT, SID_CLIENTID2, SID_LOCALEINFO, SID_REPORTCRASH,
         SID_STARTVERSIONING, SID_REPORTVERSION, SID_CDKEY3, SID_NEWS_INFO, SID_CHECKAD,
+        SID_CDKEY, SID_CDKEY2, SID_CREATEACCOUNT,
         SID_DISPLAYAD, SID_CLICKAD, SID_QUERYADURL => true,
         else => false,
     };
@@ -413,8 +421,14 @@ fn dispatch(c: *Conn, tag: []const u8, id: u8, body: []const u8) void {
         SID_NULL => {}, // keepalive
         SID_AUTH_INFO => onAuthInfo(c, tag, body),
         SID_AUTH_CHECK => onAuthCheck(c, tag, body),
-        SID_LOGONRESPONSE2 => onLogon(c, tag, body),
-        SID_CREATEACCOUNT2 => onCreateAccount(c, tag, body),
+        SID_LOGONRESPONSE2 => onLogon(c, tag, body, false),
+        SID_CREATEACCOUNT2 => onCreateAccount(c, tag, body, false),
+        // The pre-1.09 logon flow (see SID_LOGONCHALLENGEEX).
+        SID_STARTVERSIONING => onStartVersioning(c, tag, body),
+        SID_REPORTVERSION => onReportVersion(c, tag, body),
+        SID_CDKEY, SID_CDKEY2, SID_CDKEY3 => onCdKeyLegacy(c, tag, id),
+        SID_LOGONRESPONSE => onLogon(c, tag, body, true),
+        SID_CREATEACCOUNT => onCreateAccount(c, tag, body, true),
         SID_ENTERCHAT => onEnterChat(c, tag, body),
         SID_GETCHANNELLIST => onGetChannelList(c, body),
         SID_JOINCHANNEL => onJoinChannel(c, tag, body),
@@ -453,7 +467,7 @@ fn dispatch(c: *Conn, tag: []const u8, id: u8, body: []const u8) void {
         // has that the banner is actually being seen, so they are logged rather than dropped.
         SID_DISPLAYAD => log.line(tag, "ad displayed", .{}),
         SID_CLICKAD => log.line(tag, "ad clicked", .{}),
-        SID_LOCALEINFO, SID_LEAVEGAME, SID_REPORTCRASH, SID_RESETPASSWORD, SID_STARTVERSIONING, SID_REPORTVERSION, SID_LOGONRESPONSE, SID_CDKEY3 => {},
+        SID_LOCALEINFO, SID_LEAVEGAME, SID_REPORTCRASH, SID_RESETPASSWORD => {},
         else => {
             log.line(tag, "unhandled SID 0x{x:0>2} ({d} bytes)", .{ id, body.len });
             if (body.len > 0) log.hexdump(tag, body);
@@ -540,7 +554,7 @@ const LOGON_OK: u32 = 0;
 const LOGON_NO_ACCOUNT: u32 = 1; // SID_LOGONRESPONSE2: account does not exist
 const LOGON_BAD_PASSWORD: u32 = 2;
 
-fn onLogon(c: *Conn, tag: []const u8, body: []const u8) void {
+fn onLogon(c: *Conn, tag: []const u8, body: []const u8, legacy: bool) void {
     var r = proto.Reader.init(body);
     c.client_token = r.getU32();
     const echoed = r.getU32(); // the client echoes the token we sent
@@ -559,8 +573,10 @@ fn onLogon(c: *Conn, tag: []const u8, body: []const u8) void {
     log.line(tag, "logon account={s} -> result={d}", .{ acct, result });
 
     var buf: [16]u8 = undefined;
-    var w = startPacket(&buf, SID_LOGONRESPONSE2);
-    w.putU32(result);
+    // SID_LOGONRESPONSE (legacy) has the same request body but its own result codes:
+    // 1 = logged on, 0 = refused, with no way to say which.
+    var w = startPacket(&buf, if (legacy) SID_LOGONRESPONSE else SID_LOGONRESPONSE2);
+    w.putU32(if (legacy) @as(u32, if (result == LOGON_OK) 1 else 0) else result);
     finish(c, &w);
 }
 
@@ -622,7 +638,7 @@ fn logonResult(c: *Conn, server_token: u32, got: [20]u8) u32 {
     return if (auth.verify(stored, req)) LOGON_OK else LOGON_BAD_PASSWORD;
 }
 
-fn onCreateAccount(c: *Conn, tag: []const u8, body: []const u8) void {
+fn onCreateAccount(c: *Conn, tag: []const u8, body: []const u8, legacy: bool) void {
     var r = proto.Reader.init(body);
     var pwhash: [20]u8 = undefined;
     @memcpy(&pwhash, r.take20());
@@ -636,6 +652,13 @@ fn onCreateAccount(c: *Conn, tag: []const u8, body: []const u8) void {
     log.line(tag, "create account={s} -> {s}", .{ acct, if (created) "ok" else "refused/exists" });
 
     var buf: [64]u8 = undefined;
+    if (legacy) {
+        // SID_CREATEACCOUNT: same body, but 1 = created, 0 = failed, and nothing else.
+        var w = startPacket(&buf, SID_CREATEACCOUNT);
+        w.putU32(if (created) @as(u32, 1) else 0);
+        finish(c, &w);
+        return;
+    }
     var w = startPacket(&buf, SID_CREATEACCOUNT2);
     w.putU32(if (created) @as(u32, 0) else 1); // 0 = created, non-zero = name taken
     w.putStr(""); // name suggestion (on failure)
@@ -1578,7 +1601,73 @@ fn onClientId2(c: *Conn, tag: []const u8) void {
     w.putU32(0);
     w.putU32(0);
     finish(c, &w);
-    log.line(tag, "clientid2 -> clientid", .{});
+    // Real Battle.net followed CLIENTID with the logon challenge; a pre-1.09 client waits for it
+    // before it versions or logs on, because the password proof hashes this server token.
+    // A client that already sent SID_AUTH_INFO (1.09+) has its token and gets nothing new.
+    if (c.verbyte != 0) {
+        log.line(tag, "clientid2 -> clientid", .{});
+        return;
+    }
+    var cbuf: [16]u8 = undefined;
+    var cw = startPacket(&cbuf, SID_LOGONCHALLENGEEX);
+    cw.putU32(0); // UDP token (we run no UDP test)
+    cw.putU32(c.server_token);
+    finish(c, &cw);
+    log.line(tag, "clientid2 -> clientid + logonchallengeex", .{});
+}
+
+// SID_STARTVERSIONING (0x06), pre-1.09: { platform, product, verbyte, 0 } -> { FILETIME,
+// version MPQ name, formula }. The same legacy formula SID_AUTH_INFO serves; the MPQ name is the
+// old IX86verN.mpq spelling, which is what these clients derive the DLL name from.
+fn onStartVersioning(c: *Conn, tag: []const u8, body: []const u8) void {
+    var r = proto.Reader.init(body);
+    _ = r.getU32(); // platform
+    const product = r.getU32();
+    c.verbyte = @truncate(r.getU32());
+    var pc: [4]u8 = @bitCast(product);
+    log.line(tag, "startversioning product={s} verbyte={d}", .{ &pc, c.verbyte });
+    var buf: [128]u8 = undefined;
+    var w = startPacket(&buf, SID_STARTVERSIONING);
+    w.putU64(0); // MPQ filetime
+    w.putStr("IX86ver1.mpq");
+    w.putStr("A=1 B=1 C=1 4 A=A^S B=B^C C=C^A A=A^B");
+    finish(c, &w);
+}
+
+// SID_REPORTVERSION (0x07): { platform, product, verbyte, exe version, exe hash, exe info } ->
+// { result, patch path }. 2 = passed. Like SID_AUTH_CHECK, any answer is accepted; what it is
+// good for is learning which engine the client runs.
+fn onReportVersion(c: *Conn, tag: []const u8, body: []const u8) void {
+    var r = proto.Reader.init(body);
+    _ = r.getU32(); // platform
+    _ = r.getU32(); // product
+    c.verbyte = @truncate(r.getU32());
+    const exe_version = r.getU32();
+    c.exe_version = exe_version;
+    const exe_hash = r.getU32();
+    const exe_info = r.getStr();
+    if (version.resolve(exe_version, c.verbyte)) |v| {
+        c.setClientVersion(v);
+        log.line(tag, "  client engine {s}", .{v});
+    } else version.noteUnknown(exe_version, c.verbyte);
+    log.line(tag, "reportversion exeVersion=0x{x:0>8} exeHash=0x{x:0>8} exeInfo=\"{s}\"", .{ exe_version, exe_hash, exe_info });
+    var buf: [32]u8 = undefined;
+    var w = startPacket(&buf, SID_REPORTVERSION);
+    w.putU32(2); // passed
+    w.putStr(""); // patch path (only on "old version")
+    finish(c, &w);
+}
+
+// SID_CDKEY (0x30) / SID_CDKEY2 (0x36) / SID_CDKEY3 (0x42): the pre-1.09 key check (a 1.08
+// expansion client sends 0x42, both keys in one packet). Every key is accepted, as SID_AUTH_CHECK
+// accepts every key, then the key owner (empty). The "ok" code differs: 1 for 0x30/0x36, 0 for 0x42.
+fn onCdKeyLegacy(c: *Conn, tag: []const u8, id: u8) void {
+    log.line(tag, "cdkey (SID 0x{x:0>2}) -> ok", .{id});
+    var buf: [16]u8 = undefined;
+    var w = startPacket(&buf, id);
+    w.putU32(if (id == SID_CDKEY3) @as(u32, 0) else 1);
+    w.putStr("");
+    finish(c, &w);
 }
 
 // SID_QUERYADURL (0x41): the client asks for an ad URL { u32 adType }. We serve no
