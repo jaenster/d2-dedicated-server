@@ -35,6 +35,7 @@ const MCP_CANCELCREATE = @intFromEnum(mcp.Op.cancelcreate);
 const MCP_CHARRANK = @intFromEnum(mcp.Op.charrank);
 const MCP_CHARUPGRADE = @intFromEnum(mcp.Op.charupgrade);
 const MCP_CHARLIST2 = @intFromEnum(mcp.Op.charlist2);
+const MCP_CHARLIST = 0x17; // pre-1.10 list: same as 0x19 without the per-char expiration
 
 // MCP result codes from OOG_PollJoinCreatePump @0x441770 (D2Client/OOGUtilities.cpp), with the
 // string-table id each resolves to. A code not in this list falls to `default:`: no popup, no
@@ -324,7 +325,8 @@ fn dispatch(c: *DConn, tag: []const u8, id: u8, body: []const u8) void {
     }
     switch (id) {
         MCP_STARTUP => onStartup(c, tag, body),
-        MCP_CHARLIST2 => onCharList(c, tag, body),
+        MCP_CHARLIST2 => onCharList(c, tag, body, MCP_CHARLIST2),
+        MCP_CHARLIST => onCharList(c, tag, body, MCP_CHARLIST),
         MCP_CHARLOGON => onCharLogon(c, tag, body),
         MCP_CHARCREATE => onCharCreate(c, tag, body),
         MCP_CREATEGAME => onCreateGame(c, tag, body),
@@ -379,7 +381,7 @@ fn onStartup(c: *DConn, tag: []const u8, body: []const u8) void {
     finish(c, &w);
 }
 
-fn onCharList(c: *DConn, tag: []const u8, body: []const u8) void {
+fn onCharList(c: *DConn, tag: []const u8, body: []const u8, id: u8) void {
     var r = proto.Reader.init(body);
     const requested: u16 = @truncate(r.getU32());
 
@@ -389,13 +391,13 @@ fn onCharList(c: *DConn, tag: []const u8, body: []const u8) void {
     log.line(tag, "charlist requested={d} (account={s}) -> total={d} returned={d}", .{ requested, c.accountName(), total, ret });
 
     var buf: [4096]u8 = undefined;
-    var w = startPacket(&buf, MCP_CHARLIST2);
+    var w = startPacket(&buf, id);
     w.putU16(requested); // number requested
     w.putU32(@intCast(total)); // total characters on the account
     w.putU16(ret); // number returned in this packet
     var i: usize = 0;
     while (i < ret) : (i += 1) {
-        w.putU32(0xFFFF_FFFF); // expiration — far future so it's NOT "expired"
+        if (id == MCP_CHARLIST2) w.putU32(0xFFFF_FFFF); // expiration — far future so it's NOT "expired"
         w.putStr(names[i].slice()); // character name
         writeCharStat(&w, c.accountName(), names[i].slice(), @intCast(total)); // CharSel.cpp layout
         w.putU8(0); // statstring C-string terminator
