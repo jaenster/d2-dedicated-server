@@ -43,6 +43,17 @@ const SID_QUERYADURL = 0x41;
 const CLIENT_TOKEN: u32 = 0xCAFEBABE;
 const SID_AUTH_INFO = 0x50;
 const SID_AUTH_CHECK = 0x51;
+// The pre-1.09 logon flow.
+const SID_CLIENTID = 0x05;
+const SID_STARTVERSIONING = 0x06;
+const SID_REPORTVERSION = 0x07;
+const SID_LOGONCHALLENGEEX = 0x1D;
+const SID_CLIENTID2 = 0x1E;
+const SID_LOGONRESPONSE = 0x29;
+const SID_CREATEACCOUNT = 0x2A;
+const SID_QUERYREALMS = 0x34;
+const SID_LOGONREALM = 0x35;
+const SID_CDKEY3 = 0x42;
 
 // MCP opcodes
 const MCP_STARTUP = 0x01;
@@ -55,6 +66,7 @@ const MCP_LADDERDATA = 0x11;
 const MCP_JOINGAME = 0x04;
 const MCP_CHARDELETE = 0x0a;
 const MCP_CHARLIST2 = 0x19;
+const MCP_CHARLIST = 0x17; // pre-1.10: no per-character expiration
 const MCP_CHARUPGRADE = 0x18;
 
 // realm <-> game-server control opcodes. The same packets as before; they travel redis now.
@@ -194,6 +206,8 @@ pub const LadderEntry = struct {
     experience: u32 = 0,
 };
 
+pub const CharListResult = struct { total: u32, count: usize };
+
 pub const CharEntry = struct {
     name: []const u8, // slice into the caller's recv buffer
     class_id: i32 = -1,
@@ -326,6 +340,132 @@ pub const RealmClient = struct {
         const result = net.rdU32(r.body, 0);
         if (result == 0) self.account = acct;
         return result;
+    }
+
+    /// The pre-1.09 logon up to the key check, as a 1.08 client sends it: CLIENTID2 (answered
+    /// with CLIENTID and LOGONCHALLENGEEX, which carries the server token), STARTVERSIONING,
+    /// REPORTVERSION, CDKEY3. Returns the version MPQ the realm named.
+    pub fn legacyAuth(self: *RealmClient, verbyte: u32, mpq: []u8) ![]const u8 {
+        const fd = self.bnet.?;
+        var body: [64]u8 = undefined;
+        var w = net.Writer.init(&body);
+        w.zeros(20); // registration version, authority, account number, registration token, ?
+        w.cstr("PC");
+        w.cstr("user");
+        try bncsSend(fd, SID_CLIENTID2, w.slice());
+        var r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_CLIENTID) return error.ClientIdBadId;
+        r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_LOGONCHALLENGEEX) return error.NoLogonChallenge;
+        self.server_token = net.rdU32(r.body, 4);
+
+        w = net.Writer.init(&body);
+        w.u32v(0x49583836); // IX86
+        w.u32v(0x44325850); // D2XP
+        w.u32v(verbyte);
+        w.u32v(0);
+        try bncsSend(fd, SID_STARTVERSIONING, w.slice());
+        r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_STARTVERSIONING) return error.StartVersioningBadId;
+        const name = std.mem.sliceTo(r.body[8..], 0);
+        const n = @min(name.len, mpq.len);
+        @memcpy(mpq[0..n], name[0..n]);
+
+        w = net.Writer.init(&body);
+        w.u32v(0x49583836);
+        w.u32v(0x44325850);
+        w.u32v(verbyte);
+        w.u32v(self.exe_version);
+        w.u32v(0); // checksum
+        w.cstr("Game.exe");
+        try bncsSend(fd, SID_REPORTVERSION, w.slice());
+        r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_REPORTVERSION or net.rdU32(r.body, 0) != 2) return error.ReportVersionFailed;
+
+        w = net.Writer.init(&body);
+        w.u32v(0); // spawn
+        w.u32v(2); // key count
+        w.zeros(16);
+        try bncsSend(fd, SID_CDKEY3, w.slice());
+        r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_CDKEY3 or net.rdU32(r.body, 0) != 0) return error.CdKeyFailed;
+        return mpq[0..n];
+    }
+
+    /// SID_CREATEACCOUNT (0x2A): 1 = created, 0 = failed.
+    pub fn legacyCreateAccount(self: *RealmClient, acct: []const u8, password: []const u8) !u32 {
+        const fd = self.bnet.?;
+        const pwhash = xsha1.passwordHash(password);
+        var body: [128]u8 = undefined;
+        var w = net.Writer.init(&body);
+        w.bytes(&pwhash);
+        w.cstr(acct);
+        try bncsSend(fd, SID_CREATEACCOUNT, w.slice());
+        const r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_CREATEACCOUNT) return error.CreateAccountBadId;
+        return net.rdU32(r.body, 0);
+    }
+
+    /// SID_LOGONRESPONSE (0x29), proof over the token LOGONCHALLENGEEX gave: 1 = logged on, 0 = refused.
+    pub fn legacyLogin(self: *RealmClient, acct: []const u8, password: []const u8) !u32 {
+        const fd = self.bnet.?;
+        const dbl = xsha1.doubleHash(CLIENT_TOKEN, self.server_token, xsha1.passwordHash(password));
+        var body: [128]u8 = undefined;
+        var w = net.Writer.init(&body);
+        w.u32v(CLIENT_TOKEN);
+        w.u32v(self.server_token);
+        w.bytes(&dbl);
+        w.cstr(acct);
+        try bncsSend(fd, SID_LOGONRESPONSE, w.slice());
+        const r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_LOGONRESPONSE) return error.LogonBadId;
+        const result = net.rdU32(r.body, 0);
+        if (result == 1) self.account = acct;
+        return result;
+    }
+
+    /// SID_QUERYREALMS (0x34) then SID_LOGONREALM (0x35). Checks the legacy list layout (seven
+    /// extra dwords before the realm name) on the way.
+    pub fn legacyEnterRealm(self: *RealmClient) !void {
+        const fd = self.bnet.?;
+        try bncsSend(fd, SID_QUERYREALMS, &.{});
+        var r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_QUERYREALMS or net.rdU32(r.body, 4) != 1) return error.QueryRealmsBadReply;
+        if (r.body.len < 8 + 28 or !std.mem.eql(u8, std.mem.sliceTo(r.body[8 + 28 ..], 0), self.realm_name))
+            return error.QueryRealmsLayout;
+
+        var body: [128]u8 = undefined;
+        var w = net.Writer.init(&body);
+        w.u32v(1);
+        w.zeros(20);
+        w.cstr(self.realm_name);
+        try bncsSend(fd, SID_LOGONREALM, w.slice());
+        r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_LOGONREALM) return error.RealmBadId;
+        self.cookie = net.rdU32(r.body, 0);
+        self.status = net.rdU32(r.body, 4);
+        self.lo = net.rdU32(r.body, 8);
+        self.hi = net.rdU32(r.body, 12);
+        if (self.status != 0) return error.RealmLogonStatus;
+    }
+
+    /// Send SID_CLIENTID2 after SID_AUTH_INFO, as no 1.09+ client does, and report whether the
+    /// realm answered with anything besides SID_CLIENTID (it must not).
+    pub fn clientId2AfterAuth(self: *RealmClient) !bool {
+        const fd = self.bnet.?;
+        var body: [32]u8 = undefined;
+        var w = net.Writer.init(&body);
+        w.zeros(20);
+        w.cstr("PC");
+        w.cstr("user");
+        try bncsSend(fd, SID_CLIENTID2, w.slice());
+        const r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_CLIENTID) return error.ClientIdBadId;
+        // Whatever arrives within 300 ms would be the extra reply.
+        self.setBnetTimeout(300);
+        defer self.setBnetTimeout(0);
+        const extra = bncsRecv(fd, &self.rxbuf) catch return false;
+        return extra.id == SID_LOGONCHALLENGEEX;
     }
 
     pub fn enterRealm(self: *RealmClient) !void {
@@ -573,13 +713,22 @@ pub const AdInfo = struct {
 
     /// MCP_CHARLIST2 -> total; fills `out` with up to out.len entries, returns
     /// (total, count). Names/statstrings are sliced from `dst` (caller-owned).
-    pub fn charList(self: *RealmClient, out: []CharEntry, dst: []u8) !struct { total: u32, count: usize } {
+    pub fn charList(self: *RealmClient, out: []CharEntry, dst: []u8) !CharListResult {
+        return self.charListAs(MCP_CHARLIST2, out, dst);
+    }
+
+    /// MCP_CHARLIST (0x17), the pre-1.10 list: the same entries without the expiration dword.
+    pub fn charListLegacy(self: *RealmClient, out: []CharEntry, dst: []u8) !CharListResult {
+        return self.charListAs(MCP_CHARLIST, out, dst);
+    }
+
+    fn charListAs(self: *RealmClient, id: u8, out: []CharEntry, dst: []u8) !CharListResult {
         const fd = self.d2cs.?;
         var rq: [4]u8 = undefined;
         std.mem.writeInt(u32, &rq, 64, .little);
-        try mcpSend(fd, MCP_CHARLIST2, &rq);
+        try mcpSend(fd, id, &rq);
         const r = try mcpRecv(fd, &self.rxbuf);
-        if (r.id != MCP_CHARLIST2) return error.CharListBadId;
+        if (r.id != id) return error.CharListBadId;
         const b = r.body;
         const total = net.rdU32(b, 2);
         const ret = net.rdU16(b, 6);
@@ -590,7 +739,7 @@ pub const AdInfo = struct {
         var count: usize = 0;
         var i: usize = 0;
         while (i < ret and count < out.len) : (i += 1) {
-            off += 4; // expiration u32
+            if (id == MCP_CHARLIST2) off += 4; // expiration u32
             const nstart = off;
             while (off < body.len and body[off] != 0) off += 1;
             const name = body[nstart..off];
