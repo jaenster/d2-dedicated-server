@@ -125,6 +125,8 @@ const SID_LOGONCHALLENGEEX = 0x1d; // S->C after CLIENTID: udp token + server to
 const SID_CREATEACCOUNT = 0x2a; // legacy account creation
 const SID_CDKEY = 0x30; // legacy cd-key (plain)
 const SID_CDKEY2 = 0x36; // legacy cd-key (hashed)
+const SID_QUERYREALMS = 0x34; // legacy realm list (pre-1.09: seven extra dwords per realm)
+const SID_LOGONREALM = 0x35; // legacy realm logon (same layout as 0x3e)
 const SID_CHANGEPASSWORD = 0x31; // change account password
 const SID_QUERYADURL = 0x41; // ask for an ad URL
 const SID_CDKEY3 = 0x42; // legacy cd-key auth
@@ -433,8 +435,10 @@ fn dispatch(c: *Conn, tag: []const u8, id: u8, body: []const u8) void {
         SID_GETCHANNELLIST => onGetChannelList(c, body),
         SID_JOINCHANNEL => onJoinChannel(c, tag, body),
         SID_CHATCOMMAND => onChatCommand(c, tag, body),
-        SID_QUERYREALMS2 => onQueryRealms(c, tag),
-        SID_LOGONREALMEX => onLogonRealm(c, tag, body),
+        SID_QUERYREALMS2 => onQueryRealms(c, tag, SID_QUERYREALMS2),
+        SID_QUERYREALMS => onQueryRealms(c, tag, SID_QUERYREALMS),
+        SID_LOGONREALMEX => onLogonRealm(c, tag, body, SID_LOGONREALMEX),
+        SID_LOGONREALM => onLogonRealm(c, tag, body, SID_LOGONREALM),
         SID_GETFILETIME => onGetFileTime(c, tag, body),
         SID_READUSERDATA => onReadUserData(c, tag, body),
         SID_WRITEUSERDATA => onWriteUserData(c, tag, body),
@@ -1387,19 +1391,23 @@ fn handleFriendCmd(c: *Conn, tag: []const u8, fc: friendcmd.Cmd) void {
     }
 }
 
-fn onQueryRealms(c: *Conn, tag: []const u8) void {
+// SID_QUERYREALMS (0x34, pre-1.09) and SID_QUERYREALMS2 (0x40) answer with the same layout.
+fn onQueryRealms(c: *Conn, tag: []const u8, id: u8) void {
     if (trace_packets) log.line(tag, "query realms -> {s}", .{realm_name});
     var buf: [256]u8 = undefined;
-    var w = startPacket(&buf, SID_QUERYREALMS2);
+    var w = startPacket(&buf, id);
     w.putU32(0); // unknown
     w.putU32(1); // realm count
-    w.putU32(1); // unknown (per realm)
+    if (id == SID_QUERYREALMS) {
+        // pre-1.09 entry (PvPGN t_server_realmlistreply_data)
+        for ([_]u32{ 0xc0000000, 0, 0, 0, 0x00018210, 0xffffffff, 0 }) |v| w.putU32(v);
+    } else w.putU32(1); // unknown (per realm)
     w.putStr(realm_name);
     w.putStr(realm_desc);
     finish(c, &w);
 }
 
-fn onLogonRealm(c: *Conn, tag: []const u8, body: []const u8) void {
+fn onLogonRealm(c: *Conn, tag: []const u8, body: []const u8, id: u8) void {
     var r = proto.Reader.init(body);
     c.client_token = r.getU32();
     r.skip(20); // hashed realm password (not verified)
@@ -1417,7 +1425,7 @@ fn onLogonRealm(c: *Conn, tag: []const u8, body: []const u8) void {
     // chunk2[12]. The client forwards cookie+status+chunk1+chunk2 (NOT IP/Port)
     // to d2cs as MCP_STARTUP; d2cs reads the session id from chunk1.
     var buf: [128]u8 = undefined;
-    var w = startPacket(&buf, SID_LOGONREALMEX);
+    var w = startPacket(&buf, id);
     w.putU32(cookie); // MCP cookie
     w.putU32(0); // MCP status = success
     w.putU32(@truncate(sid)); // chunk1[0] = session id low
