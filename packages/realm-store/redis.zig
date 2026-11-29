@@ -1340,6 +1340,43 @@ pub fn removeGameById(gameid: u32) void {
     }
 }
 
+/// Remove one game by name (admin close). Unlike removeGameById this cannot hit a different game:
+/// game ids restart at 1 when a game server restarts, so `byid` may already name a newer game, and
+/// it is only dropped when it still points at this one. True if a record was there.
+pub fn removeGameByName(name: []const u8) bool {
+    var nb: [64]u8 = undefined;
+    const safe = gameKey(name, &nb) orelse return false;
+    const rec = findGame(safe);
+    var gk: [128]u8 = undefined;
+    const gamekey = std.fmt.bufPrint(&gk, prefix ++ "game:{s}", .{safe}) catch return false;
+
+    game_index_lock.lock();
+    defer game_index_lock.unlock();
+    const s = acquire();
+    defer release(s);
+    var r: Reader = undefined;
+    _ = command(s, &r, &.{ "DEL", gamekey });
+    const in_set = if (command(s, &r, &.{ "SREM", prefix ++ "games", safe })) |rep| switch (rep) {
+        .int => |n| n > 0,
+        else => false,
+    } else false;
+    if (rec) |g| {
+        var ik: [64]u8 = undefined;
+        if (std.fmt.bufPrint(&ik, prefix ++ "game:byid:{x}", .{g.gameid})) |idkey| {
+            const same = if (command(s, &r, &.{ "GET", idkey })) |rep| switch (rep) {
+                .bulk => |b| if (b) |v| std.mem.eql(u8, v, safe) else false,
+                else => false,
+            } else false;
+            if (same) _ = command(s, &r, &.{ "DEL", idkey });
+        } else |_| {}
+        var gb: [64]u8 = undefined;
+        if (std.fmt.bufPrint(&gb, prefix ++ "game:bygs:{x}", .{g.gsid})) |gskey| {
+            _ = command(s, &r, &.{ "SREM", gskey, safe });
+        } else |_| {}
+    }
+    return rec != null or in_set;
+}
+
 /// Expire every game hosted by a GS that disconnected, via its bygs set.
 pub fn expireGamesByGs(gsid: u32) void {
     var gb: [64]u8 = undefined;
