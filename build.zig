@@ -271,6 +271,8 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("tools/fogrewrite/main.zig"),
             .target = b.graph.host,
             .optimize = optimize,
+            // main.zig declares its file calls as extern "c", like d2patch.
+            .link_libc = true,
         }),
     });
     fogrewrite.root_module.addImport("d2engine", d2engine);
