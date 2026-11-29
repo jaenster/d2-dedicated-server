@@ -295,6 +295,8 @@ pub fn run(init: std.process.Init.Minimal) !void {
         log.line("realmd", "WARNING character flush worker did not start: {s} — saves will stay in redis", .{@errorName(e)});
 
     if (cfg.game_port != 0) {
+        // REALMD_GAME_GREETING=a701 for a 1.08 realm (see gameedge.greeting).
+        if (getenv("REALMD_GAME_GREETING")) |v| gameedge.setGreeting(std.mem.span(v));
         const game_fd = try net.listenTcp(cfg.bind, cfg.game_port);
         log.line("realmd", "embedded game edge on {d} (in-process splice; no standalone d2ingress needed)", .{cfg.game_port});
         t_game = try std.Thread.spawn(.{}, net.serve, .{ "game", game_fd, gameedge.handle });
