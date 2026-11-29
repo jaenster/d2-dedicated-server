@@ -1636,7 +1636,9 @@ fn onStartVersioning(c: *Conn, tag: []const u8, body: []const u8) void {
     log.line(tag, "startversioning product={s} verbyte={d}", .{ &pc, c.verbyte });
     var buf: [128]u8 = undefined;
     var w = startPacket(&buf, SID_STARTVERSIONING);
-    w.putU64(0); // MPQ filetime
+    // The MPQ's real time, as SID_GETFILETIME answers: the client keeps a copy it can match to it.
+    const mtime = store.bnftpMtime("IX86ver1.mpq");
+    w.putU64(if (mtime) |m| unixToFiletime(m) else 0);
     w.putStr("IX86ver1.mpq");
     w.putStr("A=1 B=1 C=1 4 A=A^S B=B^C C=C^A A=A^B");
     finish(c, &w);
