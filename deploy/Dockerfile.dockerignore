@@ -1,0 +1,3 @@
+# The Redivivus tarballs are a named build context of their own (gs-redivivus), never part of
+# the main one.
+deploy/.redivivus

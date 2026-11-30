@@ -1,0 +1,34 @@
+# Overlay for the gs-redivivus end-to-end run (deploy/redivivus-e2e.sh): compose.e2e.yaml's shape,
+# for the Redivivus server instead of gs-native. The test client runs as a container on the stack's
+# network, so nothing is published on the host and nothing collides with a local dev stack.
+#
+#   D2_MPQ_DIR=/path/to/d2 deploy/redivivus-e2e.sh
+services:
+  realmd:
+    # The MCP join reply carries the game address as a raw IPv4, so realmd gets a fixed one (see
+    # compose.e2e.yaml). Its own subnet, so this and the gs-native e2e can run side by side.
+    networks:
+      default:
+        ipv4_address: 172.28.239.10
+    environment:
+      REALMD_GAME_ADDR: "172.28.239.10"
+      REALMD_PERMISSIVE_AUTH: "1"
+
+  gs-redivivus:
+    image: ${GS_REDIVIVUS_IMAGE:-e2e-gs-redivivus:local}
+
+  stress-e2e:
+    profiles: ["redivivus"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: e2e-runner
+    depends_on:
+      realmd: { condition: service_started }
+      gs-redivivus: { condition: service_started }
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.28.239.0/24

@@ -10,6 +10,8 @@
 #                minimal 1.14d data set is baked in at /game, so the image runs with no
 #                volume; mount your own install over /game to replace it.
 #   gs-native  — the same 1.14d server without wine, its data baked in the same way.
+#   gs-redivivus - the 1.14d server on Redivivus (the engine rebuilt from source), native on
+#                amd64 and arm64. Game data from a volume, not baked in; see that target.
 #   d2host     — headless PRE-1.14 server: our host driving the engine's D2Game.dll as a
 #                library, rather than injecting into Game.exe. Built for ONE engine version
 #                and tagged for it, the way a base image is tagged for its distro:
@@ -160,6 +162,58 @@ LABEL org.d2gs.engine-version="1.14d" \
 VOLUME ["/tmp"]
 EXPOSE 4000
 ENTRYPOINT ["/d2gs-native"]
+
+# gs-redivivus: the 1.14d server on Redivivus, natively, for amd64 and arm64
+# The engine is libredivivus_server, the recovered 1.14d server built from source for Linux; the
+# program is apps/d2gs-redivivus, its realm. No wine, no i386, and no game data baked in: the MPQs
+# come from a volume at D2_MPQ_DIR (/data). Build with the Redivivus tarballs as a named context:
+#
+#   deploy/fetch-redivivus.sh
+#   docker buildx build -f deploy/Dockerfile --target gs-redivivus \
+#     --build-context redivivus=deploy/.redivivus --platform linux/amd64,linux/arm64 .
+#
+# Without that context the `redivivus` stage below is the empty default and the build stops saying
+# so. The library is a glibc 2.38 shared object, hence a glibc target and a Debian 13 runtime.
+FROM scratch AS redivivus
+
+FROM zig AS build-redivivus
+ARG TARGETARCH
+COPY --from=redivivus / /redivivus
+RUN case "$TARGETARCH" in \
+      amd64) arch=x86_64; triple=x86_64-linux-gnu.2.38 ;; \
+      arm64) arch=arm64; triple=aarch64-linux-gnu.2.38 ;; \
+      *) echo "gs-redivivus: no Redivivus build for $TARGETARCH"; exit 1 ;; \
+    esac && \
+    tree=/redivivus/redivivus-linux-$arch && \
+    if [ ! -f "$tree/include/redivivus/server.h" ]; then \
+      echo "gs-redivivus: no Redivivus tarball for $arch - run deploy/fetch-redivivus.sh and pass --build-context redivivus=deploy/.redivivus"; \
+      exit 1; \
+    fi && \
+    zigbuild d2gs-redivivus -Dtarget=$triple -Doptimize=ReleaseSafe -Dredivivus=$tree && \
+    mkdir -p /out/bin /out/lib && \
+    cp zig-out/bin/d2gs-redivivus /out/bin/ && \
+    cp -P $tree/lib/libredivivus_server.so $tree/lib/libredivivus_server.so.1 /out/lib/ && \
+    cp $tree/libSDL3.so.0 /out/lib/
+
+FROM gcr.io/distroless/cc-debian13:nonroot AS gs-redivivus
+COPY --from=build-redivivus /out /opt/d2gs
+# The library's own RUNPATH names the directory its CI built SDL3 in, so the loader is told where
+# the bundled copy is. SDL3 is linked but never opens a window or a device here; the dummy drivers
+# keep it from looking for either.
+ENV LD_LIBRARY_PATH=/opt/d2gs/lib \
+    SDL_VIDEODRIVER=dummy \
+    SDL_AUDIODRIVER=dummy \
+    D2_MPQ_DIR=/data
+ARG APP_VERSION=0.0.0
+LABEL org.d2gs.engine-version="1.14d" \
+      org.d2gs.runtime="redivivus" \
+      org.opencontainers.image.version="1.14d-redivivus-${APP_VERSION}" \
+      org.opencontainers.image.title="d2gs (1.14d, Redivivus)" \
+      org.opencontainers.image.description="Headless Diablo II 1.14d game server on Redivivus, native, no wine. Mount the 1.14d MPQs at /data."
+# 4001: game traffic from the realm's edge, served raw (apps/d2gs-redivivus/rawstream.zig). 4000:
+# the engine's own listener, fixed, compressed. 8086: health.
+EXPOSE 4001 4000 8086
+ENTRYPOINT ["/opt/d2gs/bin/d2gs-redivivus"]
 
 # build: d2host (x86-windows) for ONE engine version
 # The version is a BUILD argument, not a runtime one, and that is the point of tagging an image

@@ -102,6 +102,33 @@ services:
       D2GS_REDIS_ADDR: "redis:6379"      # its only link to the realm; realmd places games on it
       D2GS_GS_ADDR: "gs-native:4000"
 
+  # The 1.14d server on Redivivus: the engine rebuilt from source, native on amd64 and arm64, no
+  # wine (deploy/Dockerfile's gs-redivivus target). It bakes in no game data: point D2_MPQ_DIR at a
+  # folder holding your 1.14d d2data.mpq, d2exp.mpq and patch_d2.mpq (compose's env file at the
+  # repo root works) and it is mounted read-only at /data. The image is built from Redivivus's
+  # release tarballs, fetched once with deploy/fetch-redivivus.sh:
+  #
+  #   deploy/fetch-redivivus.sh
+  #   D2_MPQ_DIR=/path/to/d2 docker compose -f deploy/compose.yaml --profile redivivus up --build
+  #
+  # Like gs-native it publishes no port: clients reach it through realmd's edge.
+  gs-redivivus:
+    profiles: ["redivivus"]
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: gs-redivivus
+      additional_contexts:
+        redivivus: ./.redivivus
+    depends_on:
+      realmd: { condition: service_started }
+    environment:
+      D2GS_REDIS_ADDR: "redis:6379"
+      D2GS_GS_ADDR: "gs-redivivus:4001"
+      D2GS_MAX_GAMES: "7"
+    volumes:
+      - ${D2_MPQ_DIR:-./.no-mpq-dir-set}:/data:ro
+
 volumes:
   realmd-data:
   gs-wine:
