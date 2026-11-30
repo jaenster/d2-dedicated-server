@@ -1,0 +1,45 @@
+# A Diablo II 1.08 (D2XP, verbyte 8) client logging on to a realm and creating a character,
+# recorded off the wire on 2026-11-30 and replayed by the e2e scenario `pre109_captured_logon`.
+#
+#   <connection> c <message hex>      sent by the client (full message: BNCS ff/id/len, MCP len/id)
+#   <connection> s <id> [<body hex>]  the realm's reply: its id and, where it decides the step,
+#                                     the start of its body
+#
+# Kept as recorded: order, ids, lengths, flags, tokens the client made up, file names, names.
+# Anonymized (zeroed or replaced, lengths unchanged except where a string was swapped):
+#   0x12 LOCALEINFO   times, time zone and locale -> zero / en-US
+#   0x42 CDKEY3       key public values and hashes -> zero, key owner -> "owner"
+#   0x3d CREATEACCOUNT2  password hash -> zero; the scenario fills in its own password's
+#   0x3a LOGONRESPONSE2  server token + proof -> zero; the scenario computes them over the live token
+#   0x35 LOGONREALM   realm password proof -> zero (the realm doesn't check it), realm name -> TypeGuru
+#   MCP 0x01 STARTUP  cookie/status/session -> zero; the scenario copies them from the live 0x35 reply
+# Left out: the BNFTP downloads (IX86ver1.mpq, bnserver-D2DV.ini, the TOS, the ad), chat, and the
+# game create/join, which need a game server.
+bncs c 1e ff1e1a0001000000000000000000000000000000000000000000
+bncs s 05
+bncs s 1d
+bncs c 12 ff123c000000000000000000000000000000000000000000090400000904000009040000454e5500310055534100556e697465642053746174657300
+bncs c 06 ff06140036385849505832440800000000000000
+bncs s 06
+bncs c 07 ff072100363858495058324408000000000000000000000047616d652e65786500
+bncs s 07 02000000
+bncs c 42 ff425e000321ee6d0200000000000000100000000600000000000000000000000000000000000000000000000000000000000000100000000a000000000000000000000000000000000000000000000000000000000000006f776e657200
+bncs s 42 00000000
+bncs c 33 ff331e000400008000000000626e7365727665722d443244562e696e6900
+bncs s 33
+bncs c 3d ff3d230000000000000000000000000000000000000000004669787475726531303800
+bncs s 3d 00000000
+bncs c 3a ff3a2b00f457e1020000000000000000000000000000000000000000000000004669787475726531303800
+bncs s 3a 00000000
+bncs c 34 ff340d00000000000000000000
+bncs s 34
+bncs c 35 ff352500010000000000000000000000000000000000000000000000547970654775727500
+bncs s 35
+mcp c 01 34000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
+mcp s 01 00000000
+mcp c 17 07001708000000
+mcp s 17
+mcp c 02 1100020400000020004669787475726500
+mcp s 02 00000000
+mcp c 12 030012
+mcp s 12

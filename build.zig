@@ -714,6 +714,8 @@ pub fn build(b: *std.Build) void {
     // same IO-free RESP codec both real ends use — sharing it is what keeps the harness from
     // drifting away from the thing it tests.
     e2e.root_module.addImport("resp", resp);
+    // Recorded client sessions the harness replays (no binaries: hex text).
+    e2e.root_module.addAnonymousImport("fixture_108_logon", .{ .root_source_file = b.path("test/fixtures/pre109/1.08-logon.txt") });
     const run_e2e = b.addRunArtifact(e2e);
     run_e2e.step.dependOn(&b.addInstallArtifact(realmd, .{}).step);
     run_e2e.step.dependOn(&b.addInstallArtifact(d2ingress, .{}).step); // d2ingress_routing spawns it

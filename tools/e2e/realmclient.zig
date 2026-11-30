@@ -683,6 +683,70 @@ pub const AdInfo = struct {
         return .{ .eid = eid, .flags = net.rdU32(b, 4), .username = username, .text = text };
     }
 
+    /// Replay a recorded client session (format in test/fixtures/pre109/1.08-logon.txt): send
+    /// each `c` message as recorded, check each `s` reply's id and body start. Fills in what the
+    /// recording had to leave out: the password hash (0x3d), the token and proof over the live
+    /// server token (0x3a), and the MCP startup block from the live 0x35 reply. `line` is set to
+    /// the fixture line being worked on, so a failure can name it.
+    pub fn replay(self: *RealmClient, fixture: []const u8, password: []const u8, line: *usize) !void {
+        const pwhash = xsha1.passwordHash(password);
+        var realm_block: [16]u8 = @splat(0); // cookie, status, session id from the 0x35 reply
+        var lines = std.mem.splitScalar(u8, fixture, '\n');
+        line.* = 0;
+        while (lines.next()) |raw| {
+            line.* += 1;
+            const text = std.mem.trim(u8, raw, " \r");
+            if (text.len == 0 or text[0] == '#') continue;
+            var f = std.mem.tokenizeScalar(u8, text, ' ');
+            const conn = f.next() orelse return error.FixtureSyntax;
+            const dir = f.next() orelse return error.FixtureSyntax;
+            const id = std.fmt.parseInt(u8, f.next() orelse return error.FixtureSyntax, 16) catch return error.FixtureSyntax;
+            const hex = f.next() orelse "";
+            var buf: [256]u8 = undefined;
+            if (hex.len / 2 > buf.len) return error.FixtureSyntax;
+            const bytes = std.fmt.hexToBytes(&buf, hex) catch return error.FixtureSyntax;
+
+            const mcp = std.mem.eql(u8, conn, "mcp");
+            if (mcp and self.d2cs == null) {
+                try self.connectD2cs();
+                net.setRecvTimeout(self.d2cs.?, 5000);
+            }
+            const fd = if (mcp) self.d2cs.? else self.bnet.?;
+            if (dir[0] == 'c') {
+                const hdr: usize = if (mcp) 3 else 4;
+                if (bytes.len < hdr) return error.FixtureSyntax;
+                const body = bytes[hdr..];
+                if (!mcp and id == SID_CREATEACCOUNT2) @memcpy(body[0..20], &pwhash);
+                if (!mcp and id == SID_LOGONRESPONSE2) {
+                    std.mem.writeInt(u32, body[4..8], self.server_token, .little);
+                    const proof = xsha1.doubleHash(net.rdU32(body, 0), self.server_token, pwhash);
+                    @memcpy(body[8..28], &proof);
+                }
+                if (mcp and id == MCP_STARTUP) @memcpy(body[0..16], &realm_block);
+                if (mcp) try mcpSend(fd, id, body) else try bncsSend(fd, id, body);
+            } else {
+                var got: u8 = undefined;
+                var rbody: []const u8 = undefined;
+                if (mcp) {
+                    const r = try mcpRecv(fd, &self.rxbuf);
+                    got = r.id;
+                    rbody = r.body;
+                } else {
+                    const r = try bncsRecv(fd, &self.rxbuf);
+                    got = r.id;
+                    rbody = r.body;
+                }
+                if (got != id) return error.ReplyId;
+                if (!std.mem.startsWith(u8, rbody, bytes)) return error.ReplyBody;
+                if (!mcp and id == SID_LOGONCHALLENGEEX) self.server_token = net.rdU32(rbody, 4);
+                if (!mcp and id == SID_LOGONREALM) {
+                    if (rbody.len < 16 or net.rdU32(rbody, 4) != 0) return error.RealmLogonStatus;
+                    @memcpy(&realm_block, rbody[0..16]);
+                }
+            }
+        }
+    }
+
     /// Give bnet reads a deadline so a missing event fails instead of hanging.
     pub fn setBnetTimeout(self: *RealmClient, ms: u32) void {
         net.setRecvTimeout(self.bnet.?, ms);
