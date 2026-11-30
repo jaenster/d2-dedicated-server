@@ -519,6 +519,10 @@ pub fn setGamePlayers(gameid: u32, players: u16) bool {
     return redis.setGamePlayers(gameid, players);
 }
 
+pub fn bumpGamePlayers(gameid: u32, n: u16) bool {
+    return redis.bumpGamePlayers(gameid, n);
+}
+
 pub fn dropGamePlayers(gameid: u32, n: u16) bool {
     return redis.dropGamePlayers(gameid, n);
 }

@@ -1237,7 +1237,7 @@ fn parseGame(record: []const u8) ?GameRec {
 /// `SET ... KEEPTTL` so the game keeps the lease it already had — a join or a leave says
 /// nothing about how much longer the game should stay listed.
 pub fn setGamePlayers(gameid: u32, players: u16) bool {
-    if (!updateGamePlayers(gameid, players, 0)) return false;
+    if (!updateGamePlayers(gameid, players, 0, 0)) return false;
     // When the server last said what the count is. A join the realm counted ahead of the server
     // (see `sweepGameSeats`) is only still in the count if it happened after this.
     var ck: [64]u8 = undefined;
@@ -1249,13 +1249,20 @@ pub fn setGamePlayers(gameid: u32, players: u16) bool {
     return true;
 }
 
+/// Add `n` to a game's player count, for a join the realm counts ahead of the server. Only a game
+/// that is still listed: a CLOSEGAME may have taken the record while the join was being seated, and
+/// writing it back would list a game that no longer exists until its TTL ran out.
+pub fn bumpGamePlayers(gameid: u32, n: u16) bool {
+    return updateGamePlayers(gameid, null, 0, n);
+}
+
 /// Take `n` off a game's player count, never below zero. For a join the realm counted ahead of the
 /// server and that the player never completed.
 pub fn dropGamePlayers(gameid: u32, n: u16) bool {
-    return updateGamePlayers(gameid, null, n);
+    return updateGamePlayers(gameid, null, n, 0);
 }
 
-fn updateGamePlayers(gameid: u32, set: ?u16, drop: u16) bool {
+fn updateGamePlayers(gameid: u32, set: ?u16, drop: u16, add: u16) bool {
     var ik: [64]u8 = undefined;
     const idkey = std.fmt.bufPrint(&ik, prefix ++ "game:byid:{x}", .{gameid}) catch return false;
 
@@ -1283,7 +1290,7 @@ fn updateGamePlayers(gameid: u32, set: ?u16, drop: u16) bool {
         else => return false,
     };
     var rec = parseGame(val) orelse return false;
-    rec.players = if (set) |p| p else rec.players -| drop;
+    rec.players = if (set) |p| p else rec.players -| drop +| add;
     var vb: [game_rec_max]u8 = undefined;
     const body = formatGame(&vb, rec, rec.pw(), rec.desc()) orelse return false;
     return switch (command(s, &r, &.{ "SET", gamekey, body, "KEEPTTL" }) orelse return false) {
@@ -3612,6 +3619,18 @@ test "closing a game by name leaves an id index that a newer game took over" {
     try std.testing.expect(removeGameByName("Old Name"));
     try std.testing.expect(findGame("new name") != null);
     try std.testing.expectEqual(@as(i64, 1), testIntReply(&.{ "EXISTS", prefix ++ "game:byid:7e59" }));
+}
+
+test "a join counted after the game closed does not list the game again" {
+    try testRedis();
+    defer removeGameById(0x7e57);
+    try std.testing.expect(registerGame("Closed Race", 0x7e57, .{ 10, 0, 0, 1 }, 4000, 9, 1, 0, 0, "", "d", 8, 60));
+    try std.testing.expect(bumpGamePlayers(0x7e57, 1));
+    try std.testing.expectEqual(@as(u16, 2), findGame("closed race").?.players);
+
+    removeGameById(0x7e57); // CLOSEGAME while a join waits for its seat
+    try std.testing.expect(!bumpGamePlayers(0x7e57, 1));
+    try std.testing.expect(findGame("closed race") == null);
 }
 
 test "the last seat goes to one join only" {
