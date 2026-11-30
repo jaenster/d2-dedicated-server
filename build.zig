@@ -520,6 +520,9 @@ pub fn build(b: *std.Build) void {
         mod_tests.root_module.addImport("resp", resp);
         mod_tests.root_module.addImport("fastcall", fastcall_mod);
         mod_tests.root_module.addAnonymousImport("served_engines", .{ .root_source_file = b.path("deploy/e2e-engines.txt") });
+        // Saves each old engine wrote itself, for the save round-trip tests in d2engine/charrecord.zig.
+        mod_tests.root_module.addAnonymousImport("save_108", .{ .root_source_file = b.path("test/fixtures/saves/1.08.d2s.hex") });
+        mod_tests.root_module.addAnonymousImport("save_109d", .{ .root_source_file = b.path("test/fixtures/saves/1.09d.d2s.hex") });
         if (spec[1]) mod_tests.root_module.addImport("realm_infra", realm_infra);
         if (spec[2]) {
             if (b.lazyDependency("pg", .{ .target = host, .optimize = optimize })) |pg_dep| {

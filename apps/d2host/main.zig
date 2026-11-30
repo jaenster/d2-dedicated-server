@@ -506,8 +506,15 @@ fn pumpCharacterLoads() void {
     for (&pending) |*p| {
         if (!p.used) continue;
         p.used = false;
-        const refused = p.len == 0;
+        var refused = p.len == 0;
         if (refused) say("d2host: character fetch failed — refusing the join");
+        // Whatever this engine is handed it saves back in its own layout, over the stored save.
+        if (!refused) if (char_record) |l| if (!charrecord.accepts(p.save[0..p.len], l)) {
+            sayFmt("d2host: save is version 0x{x}, not this build's 0x{x} nor a new character — refusing the join rather than write it back older", .{
+                std.mem.readInt(u32, p.save[4..8], .little), l.version,
+            });
+            refused = true;
+        };
         // A pre-1.10 engine does not read the save the realm stores. It reads a 130-byte record
         // with its own field offsets and refuses the character otherwise — reporting the same
         // number whichever field it disliked, which is why this is a conversion and not a guess.
