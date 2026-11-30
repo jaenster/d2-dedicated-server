@@ -421,6 +421,8 @@ pub fn build(b: *std.Build) void {
     realm_tests.root_module.addImport("realm_infra", realm_infra);
     realm_tests.root_module.addImport("realm_store", realm_store);
     realm_tests.root_module.addImport("libd2", libd2);
+    realm_tests.root_module.addAnonymousImport("save_108", .{ .root_source_file = b.path("test/fixtures/saves/1.08.d2s.hex") });
+    realm_tests.root_module.addAnonymousImport("save_109d", .{ .root_source_file = b.path("test/fixtures/saves/1.09d.d2s.hex") });
     test_step.dependOn(&b.addRunArtifact(realm_tests).step);
 
     // The RESP codec. Worth its own test binary rather than riding along with realmd's: it is
