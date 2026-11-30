@@ -3453,6 +3453,21 @@ fn scPre109Logon() Result {
     return fail(name, "{s} not in the 0x17 list ({d} entries)", .{ char, cl.count });
 }
 
+// The same flow from a real 1.08 client: test/fixtures/pre109/1.08-logon.txt, recorded off the
+// wire and anonymized, replayed message by message. Logon via CREATEACCOUNT2/LOGONRESPONSE2 (what
+// the recorded client used), realm list and logon, MCP startup, charlist 0x17, character create.
+fn scPre109CapturedLogon() Result {
+    const name = "pre109_captured_logon";
+    var c = rc.RealmClient{};
+    defer c.close();
+    c.connectBnet() catch |e| return fail(name, "connectBnet {s}", .{@errorName(e)});
+    c.setBnetTimeout(5000);
+    var line: usize = 0;
+    c.replay(@embedFile("fixture_108_logon"), "fixture", &line) catch |e|
+        return fail(name, "fixture line {d}: {s}", .{ line, @errorName(e) });
+    return .{ .name = name, .status = .pass, .msg = "recorded 1.08 session replayed: account, logon, realm, MCP, 0x17, char create" };
+}
+
 // Gating: a 1.09+ client (SID_AUTH_INFO first) that sends CLIENTID2 gets CLIENTID only, never the
 // pre-1.09 LOGONCHALLENGEEX.
 fn scPre109ChallengeGated() Result {
@@ -3571,7 +3586,7 @@ fn scPre109GameEdge() Result {
 /// every create failed as "exists". Clearing them here makes a run independent of what the last
 /// one left, whatever the store is.
 const fixture_accounts = [_][]const u8{
-    "AdminMade", "AuthUser", "CopyAcct", "Pre109Acct",
+    "AdminMade", "AuthUser", "CopyAcct", "Pre109Acct", "Fixture108",
 };
 
 /// Characters a scenario expects to create, so a leftover must not be there to collide with.
@@ -3579,6 +3594,7 @@ const fixture_accounts = [_][]const u8{
 /// they are staged straight into the store.
 const fixture_chars = [_]struct { account: []const u8, char: []const u8 }{
     .{ .account = "CopyAcct", .char = "CopyCat" },
+    .{ .account = "Fixture108", .char = "Fixture" }, // created by pre109_captured_logon
 };
 
 fn resetFixtures() void {
@@ -3644,6 +3660,7 @@ pub fn main() !void {
         only("scD2ingressTokenTranslate", scD2ingressTokenTranslate),
         only("scEmbeddedGameEdge", scEmbeddedGameEdge),
         only("scPre109Logon", scPre109Logon),
+        only("scPre109CapturedLogon", scPre109CapturedLogon),
         only("scPre109ChallengeGated", scPre109ChallengeGated),
         only("scPre109GameEdge", scPre109GameEdge),
         only("scCreateAccountRealAuth", scCreateAccountRealAuth),
