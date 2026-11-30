@@ -27,6 +27,7 @@
 
 const std = @import("std");
 const cs = @import("d2engine").cs_packets;
+const huffman = @import("huffman.zig");
 
 const max_packet = cs.max_packet;
 const packetLen = cs.packetLen;
@@ -161,6 +162,15 @@ var join_len: usize = cs.join_110f_len;
 var enter_op: u8 = 0x6b;
 /// How far this engine's join block sits below the one a 1.14d client speaks.
 var op_delta: u8 = 0;
+/// 1.08 and 1.09 clients have no raw receive path: the stream goes out compressed and framed like
+/// the stock D2Net sends it (see huffman.zig), and their D2Game reads a message's size without the
+/// client-id header. Off for every other engine, and never with the 1.14d translation on: that
+/// client is greeted 0xAF00 and reads raw, so a 1.14d client on these engines runs as before.
+var legacy_stream = false;
+
+fn legacyClient() bool {
+    return legacy_stream and !translate_join;
+}
 
 /// cdecl and by plain name, like Fog's: the engine never calls this, only our host does, and a
 /// stdcall export would pick up mingw's `@4` decoration.
@@ -177,6 +187,8 @@ export fn D2NET_SetEngineVersion(v: u32) callconv(.c) i32 {
                 join_len = jp.len;
                 enter_op = cs.enterGamePacket(@enumFromInt(f.value)) orelse 0x6b;
                 op_delta = cs.join_114d - join_op;
+            legacy_stream = std.mem.eql(u8, f.name, "v108") or std.mem.eql(u8, f.name, "v109b") or
+                std.mem.eql(u8, f.name, "v109d");
             const sys = cs.systemRange(@enumFromInt(f.value)) orelse return 0;
             system_lo = sys.lo;
             system_hi = sys.hi;
@@ -194,6 +206,17 @@ fn packetLenFor(buf: []const u8) ?usize {
     if (buf.len == 0) return null;
     const op = buf[0];
     if (op >= sizes.len) return 0;
+    // 1.08/1.09's chat (0x15) and overhead message (0x14) carry no length: a u16 after the opcode, then
+    // three C strings (message, target, one more). The table's u16-length rule reads the u16 as a
+    // length and waits for bytes that never come, which stalls every packet behind it.
+    if (legacyClient() and (op == 0x14 or op == 0x15)) {
+        var i: usize = 3;
+        for (0..3) |_| {
+            const z = std.mem.indexOfScalarPos(u8, buf, i, 0) orelse return if (buf.len > 0x200) 0 else null;
+            i = z + 1;
+        }
+        return i;
+    }
     return cs.packetLenWith(sizes, buf);
 }
 
@@ -351,6 +374,10 @@ fn takeMessageFor(list: u32, buf: ?[*]u8, cap: u32) u32 {
         std.mem.copyForwards(u8, c.buf[0 .. c.len - n], c.buf[n..c.len]);
         c.len -= n;
         sayFmt("d2net: client {d} packet 0x{x} ({d} bytes)", .{ i, dst[4], n });
+        // 1.08's D2Game hands this return value to the command handlers as the message size
+        // (@0x6fc6809c → @0x6fcaba30), so it must not count the client-id header.
+        // 1.09's reads it the same way (its size-checked commands trip the hack list otherwise).
+        if (legacyClient()) return @intCast(n);
         return @intCast(total);
     }
     return no_message;
@@ -403,9 +430,22 @@ export fn SERVER_SetHackListEnabled(n: u32) callconv(.winapi) u32 {
 /// `@10006 SERVER_Send(kind, clientId, pData, nLen)`. The argument order is the engine's, read off
 /// its own call site: `push nLen; push pBuf; push clientId; push 2` at 0x6fc381a2. The real one
 /// asserts `nLen <= MAX_MSG_SIZE` before handing the buffer on, which is how we know it is the send.
-export fn SERVER_Send(kind: u32, client: u32, data: ?[*]const u8, len: u32) callconv(.winapi) u32 {
+export fn SERVER_Send(kind: u32, client: u32, data: ?[*]const u8, len_in: u32) callconv(.winapi) u32 {
     if (client >= clients.len or !clients[client].active()) return 0;
-    const p = data orelse return 0;
+    const p0 = data orelse return 0;
+    var p = p0;
+    var len = len_in;
+    // Stock 1.08 send (@0x6fc32270): kind 2, and kind 0 led by 0xa7, go out verbatim; the rest
+    // compressed with a length prefix.
+    var framed: [0x1000]u8 = undefined;
+    if (legacyClient() and kind != 2 and !(kind == 0 and len > 0 and p0[0] == 0xa7)) {
+        const n = huffman.frame(p0[0..len], &framed) orelse {
+            sayFmt("d2net: packet of {d} bytes too large to frame for client {d}", .{ len, client });
+            return 0;
+        };
+        p = &framed;
+        len = @intCast(n);
+    }
     var sent: usize = 0;
     while (sent < len) {
         const n = send(clients[client].sock, p + sent, @intCast(len - sent), 0);

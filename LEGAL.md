@@ -34,6 +34,13 @@ The addresses, offsets, and struct layouts in this project describe the retail
 **interoperability** (running the binary's own server engine in a dedicated
 configuration). No Blizzard source code is included.
 
+One table is taken from a binary rather than described: `packages/d2net/huffman.zig` carries
+the 256 code lengths of the Huffman code 1.08 and 1.09 clients decode their game stream with
+(Fog 1.08 `.data` @0x6ff822bc). It is data, not code: 256 small integers, the only form of that
+code a client accepts, so it is needed for interoperability the same way an opcode or an offset
+is. The codes are derived from the lengths by our own code, and nothing else of Fog is copied.
+It is flagged here so a review can decide on it explicitly.
+
 ## Trademarks / affiliation
 Diablo® II and Diablo® II: Lord of Destruction® are trademarks and/or copyright
 of Blizzard Entertainment, Inc. This is an **unofficial, fan-made** project. It
