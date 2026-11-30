@@ -311,6 +311,28 @@ jobs:
         if: always()
         run: $COMPOSE down -v
 
+  # The 1.14d server on Redivivus (apps/d2gs-redivivus, the gs-redivivus image): it must build for
+  # both architectures from Redivivus's release tarballs, which come from that repository's own
+  # `linux` workflow. Its end-to-end run (deploy/redivivus-e2e.sh) is not here yet: it needs game
+  # data from a volume, and the published minimal 1.14d set the other images bake in halts
+  # libredivivus_server's data load (an engine halt at line 1002), so until a set cut for it is
+  # published the run is local only.
+  gs-redivivus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: fetch the Redivivus server library
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: deploy/fetch-redivivus.sh
+      - name: the image builds for amd64 and arm64
+        # The runtime stage only copies files, so arm64 needs no emulation: zig cross-compiles.
+        run: |
+          docker buildx build -f deploy/Dockerfile --target gs-redivivus \
+            --build-context redivivus=deploy/.redivivus --platform linux/amd64,linux/arm64 .
+
   # The matrix comes from deploy/e2e-engines.txt so there is ONE list of engines and one statement
   # of what each is expected to manage. Adding an engine, or promoting one from `boot` to `world`,
   # is a line in that file and nothing here.
