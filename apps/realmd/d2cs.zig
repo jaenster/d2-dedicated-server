@@ -1016,8 +1016,10 @@ fn onJoinGame(c: *DConn, tag: []const u8, body: []const u8) void {
     // back missing — this read is what promotes it, and it is a no-op once it is there.
     warmChar(c.accountName(), c.charName());
     // Optimistic bump so the list reacts to this join right away; the GS corrects it (in
-    // both directions) as soon as the player is actually in the game.
-    if (!retaken) _ = state.global.registerGame(name, g.gameid, g.gs_ip, g.gs_port, g.gsid, g.players + 1, g.status, g.difficulty, g.pw(), g.desc(), g.max_players);
+    // both directions) as soon as the player is actually in the game. Bumped on the record as it
+    // is now, never re-registered from `g`: the game may have closed while this join waited for its
+    // seat, and registering it again would list a closed game for the full TTL.
+    if (!retaken) state.global.bumpGamePlayers(g.gameid, 1);
     // The client connects to the GS directly using the IP in the game record, so
     // any realmd instance can serve a join. Best-effort notify the GS that owns this
     // game (by its fleet id) so it can prefetch the joining account's character.
