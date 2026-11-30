@@ -107,6 +107,24 @@ pub fn fromModern(buf: []u8, l: Layout) usize {
     return buf.len;
 }
 
+/// The version the realm stores, and how long its fresh character is: a create writes the header
+/// and nothing after it (libd2's `d2s.header_size`), so anything longer has been played.
+const modern_version: u32 = 0x60;
+const fresh_size: usize = 0x14f;
+
+/// Whether an engine that wants `l` may be handed `buf` at all.
+///
+/// Whatever it is handed it writes back in its own, older layout, over what the store had. So it
+/// gets only its own save, or the realm's fresh character, which it is converted to. A character
+/// played on a newer engine would lose everything that engine wrote, and another old build's record
+/// would be read through the wrong offsets; both are refused rather than loaded.
+pub fn accepts(buf: []const u8, l: Layout) bool {
+    if (buf.len < 8) return false;
+    const ver = std.mem.readInt(u32, buf[4..8], .little);
+    if (ver == l.version) return true;
+    return ver == modern_version and buf.len <= fresh_size;
+}
+
 fn sample(name: []const u8, status: u8) [200]u8 {
     var b: [200]u8 = @splat(0);
     std.mem.writeInt(u32, b[0..4], 0xaa55aa55, .little);
@@ -190,4 +208,59 @@ test "a 1.09 save keeps its own checksum on the way back" {
     std.mem.writeInt(u32, b[0x0c..0x10], 0x1234_5678, .little);
     _ = fromModern(&b, layout(.v109d).?);
     try std.testing.expectEqual(@as(u32, 0x1234_5678), std.mem.readInt(u32, b[0x0c..0x10], .little));
+}
+
+fn fixture(comptime name: []const u8) []const u8 {
+    const hex = @embedFile(name);
+    const out = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        var b: [hex.len / 2]u8 = undefined;
+        var n: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, hex, '\n');
+        while (lines.next()) |line| {
+            if (line[0] == '#') continue;
+            const got = std.fmt.hexToBytes(b[n..], line) catch unreachable;
+            n += got.len;
+        }
+        const final = b[0..n].*;
+        break :blk final;
+    };
+    return &out;
+}
+
+test "each version's own save goes to its engine and comes back unchanged" {
+    // test/fixtures/saves: what 1.08 and 1.09d each wrote for a played character.
+    const cases = .{ .{ "save_108", version.Version.v108 }, .{ "save_109d", version.Version.v109d } };
+    inline for (cases) |c| {
+        const saved = fixture(c[0]);
+        var buf: [1024]u8 = undefined;
+        @memcpy(buf[0..saved.len], saved);
+        const l = layout(c[1]).?;
+        try std.testing.expect(accepts(saved, l));
+        try std.testing.expectEqual(saved.len, fromModern(buf[0..saved.len], l));
+        try std.testing.expectEqualSlices(u8, saved, buf[0..saved.len]);
+        // And the save decodes under the name it carries, at its own offset.
+        var blob: [1026]u8 = undefined;
+        std.mem.writeInt(u16, blob[0..2], @intCast(saved.len + 2), .little);
+        @memcpy(blob[2..][0..saved.len], saved);
+        try std.testing.expectEqualStrings("Fixture", (try @import("charsave.zig").decode(blob[0 .. saved.len + 2])).charname);
+    }
+}
+
+test "an old engine is never handed a save it would write back older" {
+    const l108 = layout(.v108).?;
+    const l109 = layout(.v109d).?;
+    // A 1.09d character on a 1.08 server, and the other way round: each would come back in the
+    // other's layout.
+    try std.testing.expect(!accepts(fixture("save_109d"), l108));
+    try std.testing.expect(!accepts(fixture("save_108"), l109));
+    // A character played on 1.10+: longer than the fresh header, so it carries what that engine wrote.
+    var played: [fresh_size + 64]u8 = @splat(0);
+    std.mem.writeInt(u32, played[0..4], 0xaa55aa55, .little);
+    std.mem.writeInt(u32, played[4..8], modern_version, .little);
+    try std.testing.expect(!accepts(&played, l108));
+    try std.testing.expect(!accepts(&played, l109));
+    // The realm's fresh character is exactly what a new pre-1.10 character starts as.
+    try std.testing.expect(accepts(played[0..fresh_size], l108));
+    try std.testing.expect(accepts(played[0..fresh_size], l109));
 }
