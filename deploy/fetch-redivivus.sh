@@ -7,7 +7,7 @@
 #
 # The tarballs are workflow artifacts, so this needs `gh` logged in (any account: the repository is
 # public, but GitHub serves artifacts only to an authenticated caller). Each arrives unpacked as
-# deploy/.redivivus/redivivus-linux-<arch>/ (include/, lib/, libSDL3.so.0), plus a RUN file naming
+# deploy/.redivivus/redivivus-linux-<arch>/ (include/, lib/), plus a RUN file naming
 # the run and commit it came from.
 set -eu
 repo=jaenster/redivivus

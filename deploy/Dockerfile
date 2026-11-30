@@ -192,27 +192,21 @@ RUN case "$TARGETARCH" in \
     zigbuild d2gs-redivivus -Dtarget=$triple -Doptimize=ReleaseSafe -Dredivivus=$tree && \
     mkdir -p /out/bin /out/lib && \
     cp zig-out/bin/d2gs-redivivus /out/bin/ && \
-    cp -P $tree/lib/libredivivus_server.so $tree/lib/libredivivus_server.so.1 /out/lib/ && \
-    cp $tree/libSDL3.so.0 /out/lib/
+    cp -P $tree/lib/libredivivus_server.so $tree/lib/libredivivus_server.so.1 /out/lib/
 
 FROM gcr.io/distroless/cc-debian13:nonroot AS gs-redivivus
 COPY --from=build-redivivus /out /opt/d2gs
-# The library's own RUNPATH names the directory its CI built SDL3 in, so the loader is told where
-# the bundled copy is. SDL3 is linked but never opens a window or a device here; the dummy drivers
-# keep it from looking for either.
-ENV LD_LIBRARY_PATH=/opt/d2gs/lib \
-    SDL_VIDEODRIVER=dummy \
-    SDL_AUDIODRIVER=dummy \
-    D2_MPQ_DIR=/data
+# The binary finds the library through its own RUNPATH ($ORIGIN/../lib); the library is headless
+# and needs nothing beyond glibc.
+ENV D2_MPQ_DIR=/data
 ARG APP_VERSION=0.0.0
 LABEL org.d2gs.engine-version="1.14d" \
       org.d2gs.runtime="redivivus" \
       org.opencontainers.image.version="1.14d-redivivus-${APP_VERSION}" \
       org.opencontainers.image.title="d2gs (1.14d, Redivivus)" \
       org.opencontainers.image.description="Headless Diablo II 1.14d game server on Redivivus, native, no wine. Mount the 1.14d MPQs at /data."
-# 4001: game traffic from the realm's edge, served raw (apps/d2gs-redivivus/rawstream.zig). 4000:
-# the engine's own listener, fixed, compressed. 8086: health.
-EXPOSE 4001 4000 8086
+# 4000: game traffic (D2GS_PORT), raw. 8086: health.
+EXPOSE 4000 8086
 ENTRYPOINT ["/opt/d2gs/bin/d2gs-redivivus"]
 
 # build: d2host (x86-windows) for ONE engine version

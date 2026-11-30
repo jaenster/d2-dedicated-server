@@ -124,7 +124,7 @@ services:
       realmd: { condition: service_started }
     environment:
       D2GS_REDIS_ADDR: "redis:6379"
-      D2GS_GS_ADDR: "gs-redivivus:4001"
+      D2GS_GS_ADDR: "gs-redivivus:4000"
       D2GS_MAX_GAMES: "7"
     volumes:
       - ${D2_MPQ_DIR:-./.no-mpq-dir-set}:/data:ro

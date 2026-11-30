@@ -20,7 +20,6 @@ const presence_mod = @import("gs_presence");
 const p = @import("realm_proto").protocol;
 const tables = @import("tables.zig");
 const netaddr = @import("netaddr.zig");
-const rawstream = @import("rawstream.zig");
 
 extern "c" fn usleep(usec: c_uint) c_int;
 extern "c" fn signal(sig: c_int, handler: ?*const fn (c_int) callconv(.c) void) ?*anyopaque;
@@ -37,10 +36,14 @@ const Config = struct {
     public_ip: [4]u8 = .{ 127, 0, 0, 1 },
     public_port: u16 = 4000,
     gsid: u32 = 0,
-    /// Where `rawstream` takes the realm's connections, 0 for none. See rawstream.zig.
-    bridge_port: u16 = 4001,
+    /// Where the engine listens for game clients.
+    port: u16 = 4000,
+    /// Connections the engine takes from one address; negative for no limit. Every client of a
+    /// realm arrives through its edge, so from one address, and the engine's own default (1)
+    /// drops every second one.
+    connections_per_ip: i32 = -1,
     /// How long a played game may stand empty before it is closed. See `tables.Games.due`.
-    empty_close_ms: i64 = 500,
+    empty_close_ms: i64 = 0,
     /// How long a game the realm made may wait for its first player.
     unjoined_close_ms: i64 = 30_000,
     log_level: i32 = rd.RD_LOG_INFO,
@@ -70,17 +73,17 @@ fn configure() bool {
     cfg.unjoined_close_ms = envInt(i64, "D2GS_UNJOINED_CLOSE_MS", cfg.unjoined_close_ms);
     cfg.log_level = envInt(i32, "D2GS_LOG_LEVEL", cfg.log_level);
 
-    cfg.bridge_port = envInt(u16, "D2GS_BRIDGE_PORT", cfg.bridge_port);
-    const listen_port: u16 = if (cfg.bridge_port != 0) cfg.bridge_port else engine_port;
+    cfg.port = envInt(u16, "D2GS_PORT", cfg.port);
+    cfg.connections_per_ip = envInt(i32, "D2GS_CONNECTIONS_PER_IP", cfg.connections_per_ip);
     var default_addr: [32]u8 = undefined;
     const advertised = env("D2GS_GS_ADDR") orelse
-        (std.fmt.bufPrint(&default_addr, "127.0.0.1:{d}", .{listen_port}) catch unreachable);
+        (std.fmt.bufPrint(&default_addr, "127.0.0.1:{d}", .{cfg.port}) catch unreachable);
     if (!parseRetrying("D2GS_GS_ADDR", advertised, &cfg.public_ip, &cfg.public_port)) return false;
-    if (cfg.public_port != listen_port) {
+    if (cfg.public_port != cfg.port) {
         // The advertised address only changes what the realm tells clients. A mismatch reads as
         // "the join was accepted and then nothing arrived", so say it at boot rather than let it be
         // found that way.
-        note("d2gs-redivivus: advertising port {d}, but this server takes the realm's connections on {d} - map {d} to {d} outside this process\n", .{ cfg.public_port, listen_port, cfg.public_port, listen_port });
+        note("d2gs-redivivus: advertising port {d}, but the engine listens on {d} - map {d} to {d} outside this process\n", .{ cfg.public_port, cfg.port, cfg.public_port, cfg.port });
     }
 
     if (env("D2GS_REDIS_ADDR")) |a| {
@@ -90,9 +93,6 @@ fn configure() bool {
     cfg.gsid = identity();
     return true;
 }
-
-/// The engine's listener. Fixed: the library cannot move it yet.
-const engine_port: u16 = 4000;
 
 /// `host:port`, retried for a while when the name does not resolve yet: in compose and in a
 /// cluster this container's own Service name can come up a moment after the container does.
@@ -390,6 +390,8 @@ fn onPlayerLeave(_: ?*anyopaque, info: [*c]const rd.rd_player_info) callconv(.c)
         if (after < before) _ = games.left(i.game_id, nowMs()) else games.abandoned(i.game_id, nowMs());
         break :blk after;
     };
+    // An emptied game is capacity the realm can use again; say so now, not at the next heartbeat.
+    if (players == 0) publish_now.store(true, .release);
     note("d2gs-redivivus: game {d} - \"{s}\", {d} left in it\n", .{ i.game_id, char, players });
     emitGameInfo(p.GAMEINFO_LEAVE, i.game_id, players, i.char_level, i.char_class, char, acct);
 }
@@ -428,7 +430,7 @@ var last_sweep_ms: i64 = 0;
 fn onTick(_: ?*anyopaque) callconv(.c) i32 {
     health.tick();
     const now = nowMs();
-    if (now - last_sweep_ms < 250) return 0;
+    if (now - last_sweep_ms < 50) return 0;
     last_sweep_ms = now;
     var ids: [tables.Games.capacity]u32 = undefined;
     const n = blk: {
@@ -538,7 +540,13 @@ var last_heartbeat_ms: i64 = 0;
 
 fn publish() void {
     const live = live_games.load(.acquire);
-    health.published = store.putHeartbeat(cfg.gsid, cfg.public_ip, cfg.public_port, cfg.max_games, live, live >= cfg.max_games, heartbeat_ttl_s, "v=1.14d");
+    // A game on its way out (empty, or asked to close) is a slot the realm may already hand out:
+    // a create that lands on it waits for the close (`create_wait_ms`). Counting it as taken made
+    // a seven-game server refuse every second round, because the realm stops sending creates to a
+    // server whose load reaches its capacity.
+    const leaving = closingGames();
+    const load = live -| leaving;
+    health.published = store.putHeartbeat(cfg.gsid, cfg.public_ip, cfg.public_port, cfg.max_games, load, load >= cfg.max_games, heartbeat_ttl_s, "v=1.14d");
     health.games_live = live;
     last_heartbeat_ms = nowMs();
 }
@@ -742,7 +750,11 @@ fn onCreateGame(seq: u32, body: []const u8) void {
                 break;
             };
             if (rc == rd.RD_ERR_FULL and nowMs() - t0 < create_wait_ms and closingGames() > 0) {
-                _ = usleep(100_000);
+                _ = usleep(50_000);
+                // This thread is the only one that publishes; while it waits here the realm must
+                // still learn about slots that came free, or the creates behind this one are
+                // turned away as "fleet is full".
+                if (publish_now.swap(false, .acq_rel)) publish();
                 continue;
             }
             result = switch (rc) {
@@ -883,6 +895,13 @@ fn onSignal(_: c_int) callconv(.c) void {
 
 pub fn main() u8 {
     if (!configure()) return 2;
+    // A library older than the header ignores the fields it does not know, and without the raw
+    // stream and the per-address limit no client of the realm gets in. Refuse it at boot.
+    const needed = @offsetOf(rd.rd_server_config, "raw_stream") + @sizeOf(u32);
+    if (rd.rd_server_config_size() < needed) {
+        note("d2gs-redivivus: libredivivus_server is too old (config {d} bytes, needs {d}: listen_port, connections_per_ip, raw_stream)\n", .{ rd.rd_server_config_size(), needed });
+        return 2;
+    }
     if (rd.rd_server_api_version() != rd.RD_SERVER_API_VERSION) {
         note("d2gs-redivivus: libredivivus_server speaks API {d}, this program {d}\n", .{ rd.rd_server_api_version(), rd.RD_SERVER_API_VERSION });
         return 2;
@@ -894,6 +913,11 @@ pub fn main() u8 {
     config.engine_args = if (cfg.engine_args) |a| a.ptr else null;
     config.max_games = cfg.max_games;
     config.log = onLog;
+    config.listen_port = cfg.port;
+    config.connections_per_ip = cfg.connections_per_ip;
+    // The realm's edge greets the client with 0xAF00 itself and splices the stream through
+    // unframed, as every server in this fleet sends it.
+    config.raw_stream = 1;
 
     var realm = std.mem.zeroes(rd.rd_realm_callbacks);
     realm.validate_join = validateJoin;
@@ -917,13 +941,6 @@ pub fn main() u8 {
     _ = signal(2, onSignal); // SIGINT
     _ = signal(15, onSignal); // SIGTERM
 
-    if (cfg.bridge_port != 0) {
-        rawstream.start(cfg.bridge_port, engine_port) catch |e| {
-            note("d2gs-redivivus: cannot listen on {d} for the realm's connections: {s}\n", .{ cfg.bridge_port, @errorName(e) });
-            return 1;
-        };
-        note("d2gs-redivivus: the realm's connections on :{d}, served raw from the engine on :{d}\n", .{ cfg.bridge_port, engine_port });
-    }
     health.gsid = cfg.gsid;
     health.games_max = cfg.max_games;
     health.start();
@@ -964,5 +981,4 @@ pub fn main() u8 {
 test {
     _ = tables;
     _ = netaddr;
-    _ = rawstream;
 }

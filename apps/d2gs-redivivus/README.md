@@ -29,28 +29,25 @@ The callbacks run on the library's server thread and never wait on the network: 
 into one ordered queue that the realm thread carries to redis, so saves and events reach the store in
 the order the engine produced them. A save the store did not take stays at the head and is retried.
 
-Games close as soon as they are empty (`D2GS_EMPTY_CLOSE_MS`, 500), or when nobody arrived within
+Games close as soon as they are empty (`D2GS_EMPTY_CLOSE_MS`, 0), or when nobody arrived within
 `D2GS_UNJOINED_CLOSE_MS` (30000) - never while a client the realm sent is still on its way. The
 engine otherwise holds a finished game's slot for minutes, and seven slots is all a process has.
 
-## The raw stream
+## The stream and the edge
 
-The realm's edge greets a client with `0xAF00` before it dials a game server, which puts the client
-in its raw receive path, and every other server in the fleet sends the game stream raw. The library
-sends it the Battle.net way (`0xAF01`, then Huffman-compressed frames) and cannot be told otherwise
-yet, so `rawstream.zig` takes the realm's connections on `D2GS_BRIDGE_PORT` (4001), dials the
-engine on 127.0.0.1:4000 and unpacks every frame on the way out. When the library can send raw it
-goes: `D2GS_BRIDGE_PORT=0` already advertises the engine's own port.
+The realm's edge greets a client with `0xAF00` before it dials a game server and splices the stream
+through unframed, so the server is configured with `raw_stream = 1`. Every client also arrives from
+the edge's one address, so `connections_per_ip = -1` (no limit); the engine's default of one drops
+every second client. Both need a library whose `rd_server_config_size()` covers them, which the
+program checks at boot.
 
 ## Known limits
 
-- **One game with players at a time.** A game logon into a game while a player is in another game
-  on the same process is dropped by the engine before `validate_join` is asked (the client sees a
-  closed socket), and a client that was loading at that moment is dropped with it. Joins one after
-  another, and any number of games created, work. This is in the library; d2gs-native documents the
-  same shape ("about half of a round's games admitted").
-- The process aborts in the library on shutdown, after the stop has saved everyone (a thread's
-  `pthread_exit` unwinding through a frame that may not throw).
+- At seven games the server is full, and a client that leaves and creates again at once reaches
+  realmd before this server has published the freed slot; realmd refuses a create on a full fleet
+  instead of waiting. Below capacity, or with a second server, it does not arise.
+- The library aborts on shutdown after the stop has saved everyone (a thread's `pthread_exit`
+  unwinding through a frame that may not throw), if the build still does it.
 
 ## Running it
 
@@ -58,21 +55,21 @@ goes: `D2GS_BRIDGE_PORT=0` already advertises the engine's own port.
 |-|-|
 | `D2_MPQ_DIR` | the folder with the 1.14d `d2data.mpq`, `d2exp.mpq`, `patch_d2.mpq` (`/data` in the image) |
 | `D2GS_REDIS_ADDR` | `host:port` of the shared store. Unset: no realm, every join refused |
-| `D2GS_GS_ADDR` | what the realm tells clients to dial, default `127.0.0.1:4001` (the bridge) |
-| `D2GS_BRIDGE_PORT` | where the raw-stream bridge listens, default 4001; 0 turns it off |
+| `D2GS_PORT` | where the engine listens, default 4000 |
+| `D2GS_GS_ADDR` | what the realm tells clients to dial, default `127.0.0.1:<D2GS_PORT>` |
+| `D2GS_CONNECTIONS_PER_IP` | the engine's per-address limit, default -1 (none) |
 | `D2GS_GSID` | fleet id; default FNV-1a over host name and advertised port |
 | `D2GS_MAX_GAMES` | 1..7, default 7 (the engine's ceiling: Fog's pool managers) |
 | `D2GS_ENGINE_ARGS` | extra engine command-line words |
 | `D2GS_LOG_LEVEL` | 0 error .. 3 debug, default 2 |
 
-The engine always listens on TCP 4000 and the bridge on `D2GS_BRIDGE_PORT`; `D2GS_GS_ADDR` changes
-only what clients are told, so map the port outside the process when you need another.
+`D2GS_GS_ADDR` changes only what clients are told; set `D2GS_PORT` to the same port, or map one to
+the other outside the process.
 
 ### The image
 
 `deploy/Dockerfile` target `gs-redivivus`: distroless Debian 13 (glibc, which the library needs),
-the binary, `libredivivus_server.so` and the bundled `libSDL3.so.0` (linked by the library, never
-used by a server). amd64 and arm64. **No game data is baked in**: mount your MPQs at `/data`.
+the binary and the headless `libredivivus_server.so`. amd64 and arm64. **No game data is baked in**: mount your MPQs at `/data`.
 
     deploy/fetch-redivivus.sh
     docker buildx build -f deploy/Dockerfile --target gs-redivivus \
@@ -89,8 +86,7 @@ Or the compose profile: `D2_MPQ_DIR=/path/to/d2 docker compose -f deploy/compose
 ## Testing
 
 `zig build test` covers the bookkeeping (`tables.zig`: join authorisations, the close rules, the
-save fence versions, the queue) and the stream decoder (`rawstream.zig`, including a frame captured
-from the library). `deploy/redivivus-e2e.sh` runs the whole stack with the real clientless: one,
-two and seven games at once, two games per login, and a character save round trip. It runs locally
+save fence versions, the queue). `deploy/redivivus-e2e.sh` runs the whole stack with the real clientless: one
+and two games at once with two games per login, seven at once, and a character save round trip. It runs locally
 only: CI builds the image for both architectures, but the published minimal 1.14d data set halts
 the library's data load, so CI has no data to give it.

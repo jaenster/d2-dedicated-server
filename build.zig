@@ -622,7 +622,7 @@ pub fn build(b: *std.Build) void {
         d2gs_redivivus_step.dependOn(&b.addFail("d2gs-redivivus needs -Dredivivus=<unpacked Redivivus Linux tarball>").step);
     }
     // Its bookkeeping is pure and tested without the library.
-    for ([_][]const u8{ "apps/d2gs-redivivus/tables.zig", "apps/d2gs-redivivus/netaddr.zig", "apps/d2gs-redivivus/rawstream.zig" }) |root| {
+    for ([_][]const u8{ "apps/d2gs-redivivus/tables.zig", "apps/d2gs-redivivus/netaddr.zig" }) |root| {
         const t = b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(root),
             .target = host,
