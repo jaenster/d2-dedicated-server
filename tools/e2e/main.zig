@@ -33,6 +33,7 @@ extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
 extern "c" fn accept(fd: c_int, addr: ?*anyopaque, len: ?*c_uint) c_int;
 extern "c" fn getsockname(fd: c_int, addr: *anyopaque, len: *c_uint) c_int;
 extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: c_uint) c_int;
+extern "c" fn signal(sig: c_int, handler: ?*anyopaque) ?*anyopaque;
 const cclose = @extern(*const fn (c_int) callconv(.c) c_int, .{ .name = "close" });
 const cshutdown = @extern(*const fn (c_int, c_int) callconv(.c) c_int, .{ .name = "shutdown" });
 
@@ -3604,6 +3605,9 @@ fn only(comptime id: []const u8, comptime run: fn () Result) Result {
 }
 
 pub fn main() !void {
+    // A scenario may write to a connection the realm already closed (a refused logon drops it).
+    // That has to fail the write, not kill the whole run with SIGPIPE.
+    _ = signal(13, @ptrFromInt(1)); // SIGPIPE, SIG_IGN
     // A whole run can be moved off the default ports. Without this, a stray realm server
     // on 6112 quietly becomes the system under test.
     const port_base = std.fmt.parseInt(u16, envOr("E2E_PORT_BASE", "0"), 10) catch 0;
