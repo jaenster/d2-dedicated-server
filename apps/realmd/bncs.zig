@@ -487,6 +487,11 @@ fn onAuthInfo(c: *Conn, tag: []const u8, body: []const u8) void {
         var chal_b64: [8]u8 = undefined;
         _ = std.base64.standard.Encoder.encode(&chal_b64, &chal_raw);
         w.putStr(&chal_b64);
+    } else if (c.verbyte != 0 and c.verbyte <= 9) {
+        // A genuine 1.09 client (verbyte 9) also logs on with SID_AUTH_INFO but runs the old
+        // CheckRevision ABI and asks for the old module name; 1.10 and later keep the default.
+        w.putStr("IX86ver1.mpq");
+        w.putStr("A=1 B=1 C=1 4 A=A^S B=B^C C=C^A A=A^B");
     } else {
         w.putStr("ver-IX86-1.mpq");
         w.putStr("A=1 B=1 C=1 4 A=A^S B=B^C C=C^A A=A^B");
