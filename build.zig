@@ -415,6 +415,15 @@ pub fn build(b: *std.Build) void {
     }) });
     test_step.dependOn(&b.addRunArtifact(clock_tests).step);
 
+    // The 1.08/1.09 game stream's compression, checked against frames a genuine 1.08 client took.
+    const huffman_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("packages/d2net/huffman.zig"),
+        .target = host,
+        .optimize = optimize,
+    }) });
+    huffman_tests.root_module.addAnonymousImport("fixture_108_game", .{ .root_source_file = b.path("test/fixtures/pre109/1.08-game.txt") });
+    test_step.dependOn(&b.addRunArtifact(huffman_tests).step);
+
     const realm_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("apps/realmd/realm_tests.zig"),
