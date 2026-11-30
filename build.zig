@@ -577,6 +577,61 @@ pub fn build(b: *std.Build) void {
     );
     b.installArtifact(d2gs_native);
 
+    // -- apps/d2gs-redivivus -----------------------------------------------------------
+    //
+    // The 1.14d game server on Redivivus: the engine is libredivivus_server, the recovered 1.14d
+    // server built from source for Linux (x86_64 and arm64), and this app is its realm. The library
+    // comes from Redivivus's Linux release tarball and is linked through its C header; point
+    // -Dredivivus at the unpacked tarball (the directory holding include/ and lib/). Built for a
+    // glibc target, because the library is a glibc shared object:
+    //
+    //   zig build d2gs-redivivus -Dtarget=x86_64-linux-gnu.2.38 -Dredivivus=/path/to/redivivus-linux-x86_64
+    //
+    // Its store client and health endpoint are d2gs-native's, taken as modules rather than copied:
+    // both servers meet the realm the same way over libc sockets.
+    const redivivus_prefix = b.option([]const u8, "redivivus", "Unpacked Redivivus Linux tarball (include/, lib/) for d2gs-redivivus");
+    const gs_store_posix = b.createModule(.{ .root_source_file = b.path("apps/d2gs-native/store.zig") });
+    gs_store_posix.addImport("resp", resp);
+    const gs_health_posix = b.createModule(.{ .root_source_file = b.path("apps/d2gs-native/health.zig") });
+    gs_health_posix.addImport("gs_health", gs_health);
+    const gs_presence = b.createModule(.{ .root_source_file = b.path("packages/gs-store/presence.zig") });
+
+    const d2gs_redivivus_step = b.step("d2gs-redivivus", "Build the native 1.14d game server on libredivivus_server (needs -Dredivivus)");
+    if (redivivus_prefix) |prefix| {
+        const d2gs_redivivus = b.addExecutable(.{
+            .name = "d2gs-redivivus",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("apps/d2gs-redivivus/main.zig"),
+                .target = host,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        d2gs_redivivus.root_module.addImport("gs_store_posix", gs_store_posix);
+        d2gs_redivivus.root_module.addImport("gs_health_posix", gs_health_posix);
+        d2gs_redivivus.root_module.addImport("gs_presence", gs_presence);
+        d2gs_redivivus.root_module.addImport("realm_proto", realm_proto);
+        d2gs_redivivus.root_module.addIncludePath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "include" }) });
+        d2gs_redivivus.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ prefix, "lib" }) });
+        // The shared library, never the static one: the static archive keeps the engine's names
+        // global, and this program has names of its own.
+        d2gs_redivivus.root_module.linkSystemLibrary("redivivus_server", .{ .use_pkg_config = .no, .preferred_link_mode = .dynamic });
+        d2gs_redivivus.root_module.addRPathSpecial("$ORIGIN/../lib");
+        d2gs_redivivus_step.dependOn(&b.addInstallArtifact(d2gs_redivivus, .{}).step);
+    } else {
+        d2gs_redivivus_step.dependOn(&b.addFail("d2gs-redivivus needs -Dredivivus=<unpacked Redivivus Linux tarball>").step);
+    }
+    // Its bookkeeping is pure and tested without the library.
+    for ([_][]const u8{ "apps/d2gs-redivivus/tables.zig", "apps/d2gs-redivivus/netaddr.zig", "apps/d2gs-redivivus/rawstream.zig" }) |root| {
+        const t = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(root),
+            .target = host,
+            .optimize = optimize,
+            .link_libc = true,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
     // ── tools ────────────────────────────────────────────────────────────────────
 
     // machoinfo — what the Mac build declares it needs. `--imports` prints the symbol list that
