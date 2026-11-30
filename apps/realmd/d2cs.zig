@@ -417,16 +417,31 @@ fn writeCharStat(w: *proto.Writer, account: []const u8, charname: []const u8, re
 }
 
 fn writeCharStatFrom(w: *proto.Writer, account: []const u8, charname: []const u8, realm_count: u32, save: []const u8) void {
-    const n = save.len;
-    const class: u8 = if (n > 0x2b) save[0x28] else 1;
-    const level: u8 = if (n > 0x2b) save[0x2b] else 1;
-    const status: u8 = if (n > 0x24) save[0x24] else 0x20; // default to expansion
-    const progression: u8 = if (n > 0x25) save[0x25] else 0;
-    const have_app = n > 0xA2;
-    const app1: []const u8 = if (have_app) save[0x88..0x93] else &.{};
-    const app2: []const u8 = if (have_app) save[0x98..0xA3] else &.{};
+    const h = headOf(save);
     const era = eraCode(store.charVersion(account, charname).slice());
-    writeStatString(w, class, level, status, progression, realm_count, app1, app2, era);
+    writeStatString(w, h.class, h.level, h.status, h.progression, realm_count, h.app1, h.app2, era);
+}
+
+/// The fields the character screen draws, out of a save's head.
+const Head = struct { class: u8, level: u8, status: u8, progression: u8, app1: []const u8, app2: []const u8 };
+
+fn headOf(save: []const u8) Head {
+    const n = save.len;
+    // Saves older than 1.09 (version < 0x5c) have no size/checksum words, so the head sits 0xc
+    // earlier: name@0x08, status@0x18, progression@0x19, class@0x22, level@0x24, and the two
+    // appearance blocks follow at 0x26 (graphic codes) and 0x36 (colour transforms).
+    const old = n > 0x24 and save[4] < 0x5c;
+    const have_app = if (old) n > 0x41 else n > 0xA2;
+    const a1: usize = if (old) 0x26 else 0x88;
+    const a2: usize = if (old) 0x36 else 0x98;
+    return .{
+        .class = if (old) save[0x22] else if (n > 0x2b) save[0x28] else 1,
+        .level = if (old) save[0x24] else if (n > 0x2b) save[0x2b] else 1,
+        .status = if (old) save[0x18] else if (n > 0x24) save[0x24] else 0x20, // default to expansion
+        .progression = if (old) save[0x19] else if (n > 0x25) save[0x25] else 0,
+        .app1 = if (have_app) save[a1 .. a1 + 11] else &.{},
+        .app2 = if (have_app) save[a2 .. a2 + 11] else &.{},
+    };
 }
 
 /// The statstring the lobby's user list draws a character from, as Battle.net sent it for a
@@ -663,7 +678,7 @@ fn charStatus(c: *DConn) u8 {
         log.line("d2cs", "char status unreadable for '{s}' ({d} bytes) -> assuming expansion softcore non-ladder", .{ c.charName(), n });
         return STATUS_EXPANSION;
     }
-    return save[0x24] & STATUS_JOIN_MASK;
+    return save[if (save[4] < 0x5c) 0x18 else 0x24] & STATUS_JOIN_MASK; // pre-1.09 head: see writeCharStatFrom
 }
 
 /// The logged-on character's progression (.d2s 0x25) — how far through the game it has got.
@@ -672,7 +687,7 @@ fn charProgression(c: *DConn) u8 {
     var save: [64]u8 = undefined;
     const n = store.getCharD2s(c.accountName(), c.charName(), &save);
     if (n <= 0x25) return 0;
-    return save[0x25] & 0x1f;
+    return save[if (save[4] < 0x5c) 0x19 else 0x25] & 0x1f;
 }
 
 /// Reply to a failed JOINGAME. All five fields still have to be on the wire: the client's
@@ -1249,14 +1264,15 @@ fn collectLadder(out: *[ladder_max]LadderEntry) usize {
             var save: [8192]u8 = undefined;
             const sz = store.getCharD2s(acct, nm.slice(), &save);
             if (sz <= 0x2b) continue;
-            const status = save[0x24];
-            const progression: u32 = if (sz > 0x25) save[0x25] else 0;
-            var stats: u32 = save[0x28] & 0xf; // class
+            const old = save[4] < 0x5c; // pre-1.09 head, see writeCharStatFrom
+            const status = save[if (old) 0x18 else 0x24];
+            const progression: u32 = save[if (old) 0x19 else 0x25];
+            var stats: u32 = save[if (old) 0x22 else 0x28] & 0xf; // class
             if (status & 0x08 != 0) stats |= 0x10; // died
             if (status & 0x20 != 0) stats |= 0x20; // expansion
             if (status & 0x04 != 0) stats |= 0x40; // hardcore
             stats |= (progression & 0x1f) << 8;
-            stats |= @as(u32, save[0x2b]) << 16; // level
+            stats |= @as(u32, save[if (old) 0x24 else 0x2b]) << 16; // level
             const cn = nm.slice();
             out[n] = .{ .stats = stats, .experience = d2s.attribute(save[0..sz], d2s.stat_experience) orelse 0 };
             @memcpy(out[n].name[0..@min(cn.len, 16)], cn[0..@min(cn.len, 16)]);
@@ -1460,4 +1476,38 @@ test "a save's header is read into the statstring, gear or none" {
     try std.testing.expectEqual(@as(u8, 99), u.level);
     try std.testing.expectEqual(@as(u8, 15), u.progression);
     try std.testing.expect(u.expansion and !u.hardcore);
+}
+
+fn fixtureSave(comptime name: []const u8) []const u8 {
+    const hex = @embedFile(name);
+    const out = comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        var b: [hex.len / 2]u8 = undefined;
+        var n: usize = 0;
+        var lines = std.mem.tokenizeScalar(u8, hex, '\n');
+        while (lines.next()) |line| {
+            if (line[0] == '#') continue;
+            n += (std.fmt.hexToBytes(b[n..], line) catch unreachable).len;
+        }
+        const final = b[0..n].*;
+        break :blk final;
+    };
+    return &out;
+}
+
+test "the character screen reads 1.08's head at its own offsets, 1.09's at the modern ones" {
+    // test/fixtures/saves: a level-1 expansion barbarian as 1.08 wrote it, a level-1 expansion
+    // sorceress as 1.09d did. Read at the modern offsets, the 1.08 one would come out as class
+    // 0xff at level 4 (0x28/0x2b are inside its appearance block).
+    const h8 = headOf(fixtureSave("save_108"));
+    try std.testing.expectEqual(@as(u8, 4), h8.class);
+    try std.testing.expectEqual(@as(u8, 1), h8.level);
+    try std.testing.expectEqual(@as(u8, 0x20), h8.status);
+    try std.testing.expectEqual(@as(usize, 11), h8.app1.len);
+    const h9 = headOf(fixtureSave("save_109d"));
+    try std.testing.expectEqual(@as(u8, 1), h9.class);
+    try std.testing.expectEqual(@as(u8, 1), h9.level);
+    try std.testing.expectEqual(@as(u8, 0x20), h9.status);
+    // And the 1.08 save's unpacked attributes agree with its head.
+    try std.testing.expectEqual(@as(?u32, h8.level), d2s.attribute(fixtureSave("save_108"), d2s.stat_level));
 }
