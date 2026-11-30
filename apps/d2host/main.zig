@@ -24,6 +24,7 @@ const saveinterval = @import("d2engine").saveinterval;
 const seats = @import("gs_seats");
 const build_options = @import("build_options");
 const health = @import("health.zig");
+const game_records_mod = @import("game_records.zig");
 
 const HMODULE = *anyopaque;
 extern "kernel32" fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *[2]u32) callconv(.winapi) void;
@@ -1091,39 +1092,22 @@ const gdt = struct {
 /// Blizzard's is null, which is what bounds it. Arities are the `RET n` of D2Server's own
 /// implementations — `__thiscall`, so `this` arrives in ECX and the callee pops the stack args.
 const GameDataVTable = extern struct {
-    destroy: *const anyopaque, // +0x00  (this, flags)      ret 4   — scalar deleting destructor
+    destroy: *const anyopaque, // +0x00  (this, record)     ret 4   — a game's record comes back (see gdtDestroy)
     alloc_record: *const anyopaque, // +0x04  (this, slot*, a, b) ret 0xc — the only one game creation uses
     release: *const anyopaque, // +0x08  (this, flags)      ret 4
     reset: *const anyopaque, // +0x0C  (this)             ret 0
     terminator: ?*const anyopaque = null,
 };
 
-/// One per-game record — and it is the engine's **game object**, not a handle to one. That is easy
-/// to under-size: the engine writes `[rec]`, `[rec+4]` and `[rec+0x14]` early, then treats the same
-/// allocation as a full game, with its CRITICAL_SECTION at +0x18, its client list at +0x88 and
-/// flags at +0xA8 (`D2GAME_UpdateAllClients` @0x6fc389c0). A 0x40-byte record let all of that land
-/// in the next record and halted the engine with "This should never happen! [sUpdateClients]".
-///
-/// The vtable is not told the size — it arrives as `(slot, 0, 0)`, because in Blizzard's host this
-/// is a template that knows its element type — so this is deliberately generous rather than
-/// measured. Pinning the true size is worth doing; guessing it small is not.
-const GameRecord = extern struct { bytes: [0x8000]u8 align(16) = @splat(0) };
-
-/// Well past the seven games a single engine has memory pools for.
-var game_records: [64]GameRecord = @splat(.{});
-var records_used: usize = 0;
+/// Well past the seven games a single engine has memory pools for. Records come back when their
+/// game ends (`gdtDestroy`), so this bounds games running at once, not games since start.
+var game_records: game_records_mod.Pool(64) = .{};
 
 /// `[this+8]` is dereferenced as a node on every insert (`edx = [esi+8]; edi = [edx+4]`), including
 /// the very first, so it can never be null. This is the sentinel it starts as.
 var list_sentinel: [4]usize align(4) = @splat(0);
 
 var vtable: GameDataVTable = undefined;
-
-/// Byte offset within a record of the chain link this host maintains. The engine writes
-/// `record[0]` (the game id) and `record[1]` and `record[0x14]` itself, so the link has to live
-/// clear of those — and it can, because the *engine reads the offset out of the slot* rather than
-/// assuming one.
-const record_link_offset = 0x20;
 
 /// vtable +0x04. `__thiscall (this /*ECX*/, slot* /*the hash bucket*/, int, int) -> void*`.
 ///
@@ -1145,28 +1129,19 @@ fn allocRecord(_: usize, _: usize, slot: usize, a: usize, b: usize) callconv(.c)
         alloc_logged = true;
         sayFmt("d2host: alloc_record(slot=0x{x}, a=0x{x}, b=0x{x})", .{ slot, a, b });
     }
-    if (records_used >= game_records.len) {
+    // Linked into the bucket `slot` names by the pool; see game_records.zig.
+    const rec = game_records.alloc(slot) orelse {
         say("d2host: game-data records exhausted");
         return 0;
-    }
-    const rec = &game_records[records_used];
-    records_used += 1;
-    rec.* = .{};
-
-    // Chain onto whatever this bucket already held, so two games that hash together both stay
-    // findable. The link offset is ours to choose because the engine reads it back from the slot.
-    if (slot != 0) {
-        const bucket: [*]usize = @ptrFromInt(slot);
-        const link: *usize = @ptrFromInt(@intFromPtr(rec) + record_link_offset + 4);
-        link.* = bucket[2];
-        bucket[0] = record_link_offset;
-        bucket[2] = @intFromPtr(rec);
-    }
+    };
     return @intFromPtr(rec);
 }
 
-fn gdtDestroy(_: usize, _: usize, _: usize) callconv(.c) usize {
-    say("d2host: game-data table destroy");
+/// vtable +0x00. The engine calls it as `(table, record)` when a game has been torn down (1.08
+/// D2Game @0x6fc691a6), so it is the record's free, not a destructor of the table: hand the record
+/// back to the pool. Anything else is only logged.
+fn gdtDestroy(_: usize, _: usize, arg: usize) callconv(.c) usize {
+    if (!game_records.release(arg)) say("d2host: game-data table destroy");
     return 0;
 }
 

@@ -447,6 +447,16 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(gs_health_tests).step);
 
+    // d2host's game-record pool: records have to come back when a game ends, or the host runs dry.
+    const d2host_record_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("apps/d2host/game_records.zig"),
+            .target = host,
+            .optimize = optimize,
+        }),
+    });
+    test_step.dependOn(&b.addRunArtifact(d2host_record_tests).step);
+
     // d2ingress's pure wire logic (the 0xAF greeting strip it applies to the GS→client splice),
     // rooted at the binary itself with its infra import.
     const ingress_tests = b.addTest(.{
