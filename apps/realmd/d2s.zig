@@ -148,6 +148,7 @@ const BitReader = struct {
 /// so a later stat cannot be located without decoding the ones before it.
 pub fn attribute(data: []const u8, stat_id: u16) ?u32 {
     const marker = std.mem.indexOf(u8, data, "gf") orelse return null;
+    if (data.len > 4 and data[4] < 0x5c) return oldAttribute(data[marker + 2 ..], stat_id);
     var r = BitReader{ .data = data[marker + 2 ..] };
     while (true) {
         const id = r.read(9) orelse return null;
@@ -156,6 +157,34 @@ pub fn attribute(data: []const u8, stat_id: u16) ?u32 {
         const v = r.read(stat_bits[id]) orelse return null;
         if (id == stat_id) return v;
     }
+}
+
+/// Pre-1.09 saves (1.08 and older) keep the attributes unpacked: a u16 bitmask of the
+/// stats present, one pad byte, then a little-endian u32 per present stat in id order.
+/// The skills marker "if" must follow the last value, which tells a misread apart.
+fn oldAttribute(sect: []const u8, stat_id: u16) ?u32 {
+    if (stat_id >= stat_bits.len or sect.len < 3) return null;
+    const mask = std.mem.readInt(u16, sect[0..2], .little);
+    const count = @popCount(mask);
+    const end = 3 + @as(usize, count) * 4;
+    if (sect.len < end + 2 or !std.mem.eql(u8, sect[end .. end + 2], "if")) return null;
+    if (mask & (@as(u16, 1) << @intCast(stat_id)) == 0) return null;
+    const before = @popCount(mask & ((@as(u16, 1) << @intCast(stat_id)) - 1));
+    const at = 3 + @as(usize, before) * 4;
+    return std.mem.readInt(u32, sect[at..][0..4], .little);
+}
+
+test "attribute reads a 1.08 save's unpacked attributes" {
+    // A level-9 sorceress as 1.08 wrote her: version 0x59, mask 0xbfef (no statpts, no gold).
+    const hex = "67 66 ef bf 00 0f 00 00 00 3c 00 00 00 19 00 00 00 14 00 00 00 04 00 00 00 00 49 00 00 00 44 00 00 00 65 00 00 00 65 00 00 00 5c 00 00 00 5c 00 00 09 00 00 00 d1 ae 00 00 99 06 00 00 69 66";
+    var save = [_]u8{0} ** 128;
+    save[4] = 0x59;
+    var n: usize = 16;
+    var it = std.mem.tokenizeScalar(u8, hex, ' ');
+    while (it.next()) |b| : (n += 1) save[n] = try std.fmt.parseInt(u8, b, 16);
+    try std.testing.expectEqual(@as(?u32, 9), attribute(&save, stat_level));
+    try std.testing.expectEqual(@as(?u32, 44753), attribute(&save, stat_experience));
+    try std.testing.expectEqual(@as(?u32, null), attribute(&save, 14));
 }
 
 test "the attribute widths agree with libd2's" {
@@ -174,6 +203,7 @@ test "attribute walks the packed list and finds experience" {
     // terminator, packed LSB-first exactly as the game writes it.
     var save = [_]u8{0} ** 64;
     @memcpy(save[0..8], "HEADERgf");
+    save[4] = 0x60; // a 1.09+ version, so the packed layout applies
     var bit: usize = 0;
     const put = struct {
         fn f(buf: []u8, at: *usize, value: u32, width: u8) void {
