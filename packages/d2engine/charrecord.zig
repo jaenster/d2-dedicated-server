@@ -84,6 +84,10 @@ fn checksum(buf: []u8) u32 {
 /// record out of the front.
 pub fn fromModern(buf: []u8, l: Layout) usize {
     if (buf.len < size) return buf.len;
+    // A save this build wrote itself already carries its version and its shape. Rewriting it as if
+    // it were modern would read the name out of 0x14 — inside this record's name — and stamp the
+    // header over a character the engine would have taken as it is.
+    if (std.mem.readInt(u32, buf[4..8], .little) == l.version) return buf.len;
     if (l.shape == .version_only) {
         std.mem.writeInt(u32, buf[4..8], l.version, .little);
         const c = checksum(buf);
@@ -164,4 +168,26 @@ test "1.09 keeps the modern layout and only its version differs" {
     try std.testing.expectEqualSlices(u8, &before_name, b[modern_name..][0..16]);
     // And its checksum is real here, because 0x0C is the checksum in this shape.
     try std.testing.expect(std.mem.readInt(u32, b[0x0c..0x10], .little) != 0xdeadbeef);
+}
+
+test "a save the engine wrote itself comes back unchanged" {
+    // What 1.07 hands to pfSaveDatabaseCharacter is already its record; the next join must get
+    // those bytes, not a second conversion of them.
+    var b: [200]u8 = @splat(0);
+    std.mem.writeInt(u32, b[0..4], 0xaa55aa55, .little);
+    std.mem.writeInt(u32, b[4..8], 0x57, .little);
+    @memcpy(b[8..][0..7], "Persist");
+    std.mem.writeInt(u32, b[0x18..0x1c], 0x20, .little);
+    b[0x24] = 0x99; // modern status offset — must not be copied anywhere
+    const before = b;
+    try std.testing.expectEqual(b.len, fromModern(&b, layout(.v107).?));
+    try std.testing.expectEqualSlices(u8, &before, &b);
+}
+
+test "a 1.09 save keeps its own checksum on the way back" {
+    var b = sample("Zeta", 0x21);
+    std.mem.writeInt(u32, b[4..8], 0x5c, .little);
+    std.mem.writeInt(u32, b[0x0c..0x10], 0x1234_5678, .little);
+    _ = fromModern(&b, layout(.v109d).?);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), std.mem.readInt(u32, b[0x0c..0x10], .little));
 }
