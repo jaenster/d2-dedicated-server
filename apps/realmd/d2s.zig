@@ -164,6 +164,7 @@ pub fn attribute(data: []const u8, stat_id: u16) ?u32 {
 /// The skills marker "if" must follow the last value, which tells a misread apart.
 fn oldAttribute(sect: []const u8, stat_id: u16) ?u32 {
     if (stat_id >= stat_bits.len or sect.len < 3) return null;
+    if (stat_id >= 16) return null; // the mask holds stats 0..15 only
     const mask = std.mem.readInt(u16, sect[0..2], .little);
     const count = @popCount(mask);
     const end = 3 + @as(usize, count) * 4;
