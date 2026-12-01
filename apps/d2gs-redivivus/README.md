@@ -75,10 +75,8 @@ has passed on both. **No game data is baked in**: mount the MPQs at `/data`.
     docker run -v /path/to/d2:/data:ro -e D2GS_REDIS_ADDR=redis:6379 -e D2GS_GS_ADDR=gs:4000 \
       ghcr.io/jaenster/d2gs:1.14d-redivivus
 
-The data is `d2data.mpq`, `d2exp.mpq` and `patch_d2.mpq` as installed, or the cut-down set
-`tools/redivivus-testdata.sh` makes from the published minimal one. The minimal set as published
-does not load: `tools/mpqmin` recompresses with zlib, and the library's Storm halts on those
-members ("line 1002"); `mpqmin --pkware` makes archives it reads.
+The data is `d2data.mpq`, `d2exp.mpq` and `patch_d2.mpq` as installed, or the published minimal
+set (`tools/redivivus-testdata.sh` fetches it and lower-cases the names).
 
 The library is pinned in `deploy/redivivus.lock` (a `linux` run on redivivus main, its commit, the
 tarballs' sha256); `deploy/fetch-redivivus.sh` fetches and verifies it, `--update` moves the pin.
@@ -99,5 +97,5 @@ Or the compose profile `redivivus` (see deploy/compose.yaml).
 `zig build test` covers the bookkeeping (`tables.zig`: join authorisations, the close rules, the
 save fence versions, the queue). `deploy/redivivus-e2e.sh` runs the whole stack with the real clientless: one,
 two and seven games at once with every client going straight into its next game, and a character
-save round trip. CI runs it on an amd64 and an arm64 runner (`e2e-redivivus`) with the cut-down
-data `tools/redivivus-testdata.sh` makes.
+save round trip. CI runs it on an amd64 and an arm64 runner (`e2e-redivivus`) with the minimal
+data `tools/redivivus-testdata.sh` fetches.

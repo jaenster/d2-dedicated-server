@@ -38,6 +38,10 @@ on:
       - deploy/build-d2host.sh
       - deploy/gs-entrypoint.sh
       - deploy/d2host-entrypoint.sh
+      - deploy/redivivus.lock
+      - deploy/fetch-redivivus.sh
+      - deploy/redivivus-e2e.sh
+      - deploy/compose.redivivus-e2e.yaml
       - build.zig
       - build.zig.zon
       # The test suites themselves: a change to what verifies the images has to run before it is
@@ -355,9 +359,9 @@ jobs:
   # The same image end to end, on a runner of each architecture: realmd, redis, postgres and the
   # Redivivus server, driven by the real clientless (deploy/redivivus-e2e.sh): one, two and seven
   # games at once with every client going straight into its next game, and a character save round
-  # trip. The game data is the published minimal 1.14d set, repacked the way the library can read
-  # it (tools/redivivus-testdata.sh). realmd's image is x86_64, so the arm64 runner runs it under
-  # QEMU; the game server under test runs natively on both.
+  # trip. The game data is the published minimal 1.14d set as it is (tools/redivivus-testdata.sh).
+  # realmd's image is x86_64, so the arm64 runner runs it under QEMU; the game server under test
+  # runs natively on both.
   e2e-redivivus:
     strategy:
       fail-fast: false
@@ -366,7 +370,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     env:
-      ZIG_VERSION: "0.16.0"
       D2_MPQ_DIR: /tmp/d2-mpq
       E2E_LOGS: /tmp/e2e-logs
     steps:
@@ -376,15 +379,6 @@ jobs:
         with:
           platforms: amd64
       - uses: docker/setup-buildx-action@v3
-      - name: install zig and what mpqmin links
-        run: |
-          curl -sSL --fail --retry 5 --retry-delay 3 --retry-all-errors \
-            "https://ziglang.org/download/${ZIG_VERSION}/zig-$(uname -m)-linux-${ZIG_VERSION}.tar.xz" \
-            | tar -xJ -C /opt
-          echo "/opt/zig-$(uname -m)-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
-          sudo apt-get update -qq
-          # mpqmin links StormLib (built by tools/redivivus-testdata.sh), zlib and bzip2.
-          sudo apt-get install -y --no-install-recommends zlib1g-dev libbz2-dev
       - name: fetch the pinned Redivivus server library
         env:
           GH_TOKEN: ${{ github.token }}

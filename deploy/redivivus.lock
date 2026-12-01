@@ -1,7 +1,7 @@
 # The Redivivus server library gs-redivivus is built from: a linux workflow run on
 # jaenster/redivivus main, the commit it built, and each tarball's sha256.
 # Written by deploy/fetch-redivivus.sh --update; checked by every fetch.
-run=46645507571
-commit=a56a6624516c03b5ecce485f5e0027b702cbcf8a
-sha256.x86_64=df4125966e5d28dcbf3d8c292075b9e4980f7ddd050a08c973082a057f9f01d0
-sha256.arm64=2773db451418ce58b636889db4b6548e44079a117935397bbf72743ff63dabbe
+run=46670316002
+commit=7184713394d012eb895c0bd5b5fc37f19c9686d9
+sha256.x86_64=0a5c7520dde5707e5cb214732066a3d26e0dcfad94692c29b805cba9c95e22c7
+sha256.arm64=7a78c7cb79993ff7278debef05a69dab5c2829026557dc833836656bac2dd8f6
