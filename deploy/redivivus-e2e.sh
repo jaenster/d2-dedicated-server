@@ -9,8 +9,9 @@
 # image needs deploy/.redivivus (deploy/fetch-redivivus.sh) when it is built here.
 #
 # What it asserts:
-#   1. games: one client, then two at once (two games per login, so slots are given back and
-#      reused), then seven at once (the engine's ceiling), each client in its own game;
+#   1. games: one client, then two at once, then seven at once (the engine's ceiling), each client
+#      in its own game and going straight from one game into the next, so every slot is given
+#      back and reused at full capacity;
 #   2. a character save round trip: a character plays, leaves, and the server's save lands in the
 #      store as a valid .d2s at a new version; it then plays again and the server loads exactly the
 #      version it saved;
@@ -56,12 +57,10 @@ stress() {
 # 1. one game, then two, then seven at once
 stress --rounds 3 --clients 1 --runs 2 --chars RgsA:0
 stress --rounds 3 --clients 2 --runs 2 --chars RgsA:0,RgsB:1
-# Seven is the engine's ceiling, so this round fills the server. Once, and one game per login: a
-# client that leaves a full server and creates again at once reaches realmd before the server has
-# published the slot its leave frees, and realmd refuses a create on a full fleet rather than
-# waiting for one. That is the realm's policy at capacity, not this server's; slot reuse is what
-# the rounds above already cover.
-stress --rounds 1 --clients 7 --runs 1 --chars RgsA:0,RgsB:1,RgsC:2,RgsD:3,RgsE:4,RgsF:5,RgsG:6
+# Seven is the engine's ceiling, so these rounds fill the server, and every client goes straight
+# from its first game into its next: its create reaches the realm before this server has
+# published the slot the leave frees, which realmd waits out (fleet.capacity_wait_us).
+stress --rounds 2 --clients 7 --runs 2 --chars RgsA:0,RgsB:1,RgsC:2,RgsD:3,RgsE:4,RgsF:5,RgsG:6
 
 # 2. the save round trip. First let whatever a failed phase above left behind close: a game the
 # realm sent a client to is held for the join's lifetime (15 s), an unjoined one for 30 s.

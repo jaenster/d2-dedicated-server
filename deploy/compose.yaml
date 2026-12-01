@@ -103,10 +103,15 @@ services:
       D2GS_GS_ADDR: "gs-native:4000"
 
   # The 1.14d server on Redivivus: the engine rebuilt from source, native on amd64 and arm64, no
-  # wine (deploy/Dockerfile's gs-redivivus target). It bakes in no game data: point D2_MPQ_DIR at a
-  # folder holding your 1.14d d2data.mpq, d2exp.mpq and patch_d2.mpq (compose's env file at the
-  # repo root works) and it is mounted read-only at /data. The image is built from Redivivus's
-  # release tarballs, fetched once with deploy/fetch-redivivus.sh:
+  # wine (deploy/Dockerfile's gs-redivivus target, published as ghcr.io/jaenster/d2gs:1.14d-redivivus).
+  # It bakes in no game data: point D2_MPQ_DIR at a folder holding your 1.14d d2data.mpq, d2exp.mpq
+  # and patch_d2.mpq (retail archives as installed, or tools/redivivus-testdata.sh's cut-down set;
+  # compose's env file at the repo root works) and it is mounted read-only at /data.
+  #
+  #   D2_MPQ_DIR=/path/to/d2 docker compose -f deploy/compose.yaml --profile redivivus pull gs-redivivus
+  #   D2_MPQ_DIR=/path/to/d2 docker compose -f deploy/compose.yaml --profile redivivus up
+  #
+  # or build it here from the pinned Redivivus library instead of pulling it:
   #
   #   deploy/fetch-redivivus.sh
   #   D2_MPQ_DIR=/path/to/d2 docker compose -f deploy/compose.yaml --profile redivivus up --build
@@ -114,6 +119,7 @@ services:
   # Like gs-native it publishes no port: clients reach it through realmd's edge.
   gs-redivivus:
     profiles: ["redivivus"]
+    image: ${GS_REDIVIVUS_IMAGE:-ghcr.io/jaenster/d2gs:1.14d-redivivus}
     build:
       context: ..
       dockerfile: deploy/Dockerfile

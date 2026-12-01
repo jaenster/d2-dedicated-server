@@ -41,13 +41,12 @@ the edge's one address, so `connections_per_ip = -1` (no limit); the engine's de
 every second client. Both need a library whose `rd_server_config_size()` covers them, which the
 program checks at boot.
 
-## Known limits
+## At capacity
 
-- At seven games the server is full, and a client that leaves and creates again at once reaches
-  realmd before this server has published the freed slot; realmd refuses a create on a full fleet
-  instead of waiting. Below capacity, or with a second server, it does not arise.
-- The library aborts on shutdown after the stop has saved everyone (a thread's `pthread_exit`
-  unwinding through a frame that may not throw), if the build still does it.
+A process runs at most seven games. When a client leaves a full server and creates its next game at
+once, its create reaches realmd before this server has closed the old game and published the slot;
+realmd waits up to three seconds for a full fleet to free one (`fleet.capacity_wait_us`) instead of
+refusing, and this server counts a game it is closing as free capacity.
 
 ## Running it
 
@@ -69,14 +68,26 @@ the other outside the process.
 ### The image
 
 `deploy/Dockerfile` target `gs-redivivus`: distroless Debian 13 (glibc, which the library needs),
-the binary and the headless `libredivivus_server.so`. amd64 and arm64. **No game data is baked in**: mount your MPQs at `/data`.
+the binary and the headless `libredivivus_server.so`, for linux/amd64 and linux/arm64. CI publishes
+it as `ghcr.io/jaenster/d2gs:1.14d-redivivus-<sha>` and moves `d2gs:1.14d-redivivus` once its e2e
+has passed on both. **No game data is baked in**: mount the MPQs at `/data`.
+
+    docker run -v /path/to/d2:/data:ro -e D2GS_REDIS_ADDR=redis:6379 -e D2GS_GS_ADDR=gs:4000 \
+      ghcr.io/jaenster/d2gs:1.14d-redivivus
+
+The data is `d2data.mpq`, `d2exp.mpq` and `patch_d2.mpq` as installed, or the cut-down set
+`tools/redivivus-testdata.sh` makes from the published minimal one. The minimal set as published
+does not load: `tools/mpqmin` recompresses with zlib, and the library's Storm halts on those
+members ("line 1002"); `mpqmin --pkware` makes archives it reads.
+
+The library is pinned in `deploy/redivivus.lock` (a `linux` run on redivivus main, its commit, the
+tarballs' sha256); `deploy/fetch-redivivus.sh` fetches and verifies it, `--update` moves the pin.
 
     deploy/fetch-redivivus.sh
     docker buildx build -f deploy/Dockerfile --target gs-redivivus \
       --build-context redivivus=deploy/.redivivus --platform linux/amd64,linux/arm64 .
-    docker run -v /path/to/d2:/data:ro -e D2GS_REDIS_ADDR=redis:6379 -e D2GS_GS_ADDR=gs:4000 ...
 
-Or the compose profile: `D2_MPQ_DIR=/path/to/d2 docker compose -f deploy/compose.yaml --profile redivivus up`.
+Or the compose profile `redivivus` (see deploy/compose.yaml).
 
 ### Building outside Docker
 
@@ -86,7 +97,7 @@ Or the compose profile: `D2_MPQ_DIR=/path/to/d2 docker compose -f deploy/compose
 ## Testing
 
 `zig build test` covers the bookkeeping (`tables.zig`: join authorisations, the close rules, the
-save fence versions, the queue). `deploy/redivivus-e2e.sh` runs the whole stack with the real clientless: one
-and two games at once with two games per login, seven at once, and a character save round trip. It runs locally
-only: CI builds the image for both architectures, but the published minimal 1.14d data set halts
-the library's data load, so CI has no data to give it.
+save fence versions, the queue). `deploy/redivivus-e2e.sh` runs the whole stack with the real clientless: one,
+two and seven games at once with every client going straight into its next game, and a character
+save round trip. CI runs it on an amd64 and an arm64 runner (`e2e-redivivus`) with the cut-down
+data `tools/redivivus-testdata.sh` makes.
