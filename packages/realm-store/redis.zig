@@ -1293,8 +1293,11 @@ fn updateGamePlayers(gameid: u32, set: ?u16, drop: u16, add: u16) bool {
     rec.players = if (set) |p| p else rec.players -| drop +| add;
     var vb: [game_rec_max]u8 = undefined;
     const body = formatGame(&vb, rec, rec.pw(), rec.desc()) orelse return false;
-    return switch (command(s, &r, &.{ "SET", gamekey, body, "KEEPTTL" }) orelse return false) {
-        .status, .bulk, .int => true,
+    // XX: the lock only covers this process. Another realmd may have deleted the game since the GET,
+    // and a plain SET would bring it back without a TTL. A nil reply means it was gone.
+    return switch (command(s, &r, &.{ "SET", gamekey, body, "XX", "KEEPTTL" }) orelse return false) {
+        .status, .int => true,
+        .bulk => |b| b != null,
         .array_len, .err => false,
     };
 }
