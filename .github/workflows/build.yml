@@ -311,27 +311,92 @@ jobs:
         if: always()
         run: $COMPOSE down -v
 
-  # The 1.14d server on Redivivus (apps/d2gs-redivivus, the gs-redivivus image): it must build for
-  # both architectures from Redivivus's release tarballs, which come from that repository's own
-  # `linux` workflow. Its end-to-end run (deploy/redivivus-e2e.sh) is not here yet: it needs game
-  # data from a volume, and the published minimal 1.14d set the other images bake in halts
-  # libredivivus_server's data load (an engine halt at line 1002), so until a set cut for it is
-  # published the run is local only.
+  # The 1.14d server on Redivivus (apps/d2gs-redivivus, the gs-redivivus image), native on amd64 and
+  # arm64. Built from the Redivivus library deploy/redivivus.lock pins, for both platforms in one
+  # manifest, and pushed as d2gs:1.14d-redivivus-<sha> (plus -<release> on a vN.N.N tag) the way the
+  # engines job tags d2gs:<engine>-<sha>; `promote` moves the floating d2gs:1.14d-redivivus once
+  # e2e-redivivus has passed on both architectures.
   gs-redivivus:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: fetch the Redivivus server library
+      - uses: docker/login-action@v3
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: fetch the pinned Redivivus server library
         env:
           GH_TOKEN: ${{ github.token }}
         run: deploy/fetch-redivivus.sh
-      - name: the image builds for amd64 and arm64
-        # The runtime stage only copies files, so arm64 needs no emulation: zig cross-compiles.
+      - name: work out the tags
+        id: tags
         run: |
-          docker buildx build -f deploy/Dockerfile --target gs-redivivus \
-            --build-context redivivus=deploy/.redivivus --platform linux/amd64,linux/arm64 .
+          {
+            echo "list<<EOF"
+            echo "ghcr.io/jaenster/d2gs:1.14d-redivivus-${GITHUB_SHA}"
+            if [ "${{ github.ref_type }}" = tag ]; then echo "ghcr.io/jaenster/d2gs:1.14d-redivivus-${GITHUB_REF_NAME#v}"; fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      # The runtime stage only copies files, so arm64 needs no emulation: zig cross-compiles.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: gs-redivivus
+          build-contexts: redivivus=deploy/.redivivus
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.tags.outputs.list }}
+
+  # The same image end to end, on a runner of each architecture: realmd, redis, postgres and the
+  # Redivivus server, driven by the real clientless (deploy/redivivus-e2e.sh): one, two and seven
+  # games at once with every client going straight into its next game, and a character save round
+  # trip. The game data is the published minimal 1.14d set, repacked the way the library can read
+  # it (tools/redivivus-testdata.sh). realmd's image is x86_64, so the arm64 runner runs it under
+  # QEMU; the game server under test runs natively on both.
+  e2e-redivivus:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      ZIG_VERSION: "0.16.0"
+      D2_MPQ_DIR: /tmp/d2-mpq
+      E2E_LOGS: /tmp/e2e-logs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.runner == 'ubuntu-24.04-arm'
+        with:
+          platforms: amd64
+      - uses: docker/setup-buildx-action@v3
+      - name: install zig and StormLib
+        run: |
+          curl -sSL --fail --retry 5 --retry-delay 3 --retry-all-errors \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-$(uname -m)-linux-${ZIG_VERSION}.tar.xz" \
+            | tar -xJ -C /opt
+          echo "/opt/zig-$(uname -m)-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libstorm-dev
+      - name: fetch the pinned Redivivus server library
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: deploy/fetch-redivivus.sh
+      - name: the game data
+        run: |
+          mkdir -p "$E2E_LOGS"
+          tools/redivivus-testdata.sh "$D2_MPQ_DIR"
+      - name: games and a save round trip
+        run: deploy/redivivus-e2e.sh
+      - name: server logs
+        if: always()
+        run: tail -n 200 "$E2E_LOGS"/gs-redivivus.log || true
 
   # The matrix comes from deploy/e2e-engines.txt so there is ONE list of engines and one statement
   # of what each is expected to manage. Adding an engine, or promoting one from `boot` to `world`,
@@ -405,7 +470,7 @@ jobs:
         run: for f in .stack/*.log; do echo "===== $f ====="; tail -60 "$f"; done
 
   promote:
-    needs: [build, engines, test, e2e, engine-e2e-run]
+    needs: [build, engines, test, e2e, engine-e2e-run, gs-redivivus, e2e-redivivus]
     timeout-minutes: 10
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -433,6 +498,11 @@ jobs:
           docker buildx imagetools create \
             -t ghcr.io/jaenster/d2gs:latest \
             "ghcr.io/jaenster/d2gs:1.14d-${{ github.sha }}"
+      - name: gs-redivivus -> d2gs:1.14d-redivivus
+        run: |
+          docker buildx imagetools create \
+            -t ghcr.io/jaenster/d2gs:1.14d-redivivus \
+            "ghcr.io/jaenster/d2gs:1.14d-redivivus-${{ github.sha }}"
 
   # The required status check, and the only one that speaks for the whole expensive half of this
   # workflow. Seconds to run.
