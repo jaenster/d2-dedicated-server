@@ -52,6 +52,7 @@ to it. See [`docs/redis.md`](docs/redis.md).
 | `REALMD_DATA_DIR` | `realmd-data` | where BNFTP assets are read from (read-only image content) |
 | `REALMD_INSTANCE` | `realmd-0` | REQUIRED to differ per instance: it seeds session ids and dispatch request ids, so two instances sharing one collect each other's replies |
 | `REALMD_GAME_PORT` | `0` (off) | run the embedded game edge on this port instead of a separate d2ingress |
+| `REALMD_PRE109_GAME_EDGE` | off | the embedded edge also serves 1.07-1.09 clients: it notes each address's engine at create/join, greets those `a7 01` and accepts their 0x65 logon. Off, the edge is byte for byte as for 1.10+ only. d2ingress does not do this (it always greets `af00`) |
 | `REALMD_LOG_JSON` | off | structured JSON logs to stdout (for Loki) |
 | `REALMD_CAPTURE` | off | hexdump raw bytes instead of speaking the protocol |
 
