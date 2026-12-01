@@ -56,11 +56,14 @@ fn msg(comptime fmt: []const u8, args: anytype) []const u8 {
 
 // --- crafts: minimal_d2s ---
 const D2S_SIGNATURE: u32 = 0xAA55AA55;
+/// 1.10+ (0x60). Below 0x5c the realm reads a save at the pre-1.09 offsets.
+const D2S_VERSION: u32 = 0x60;
 
-/// Minimal .d2s: sig@0, expansion bit@0x24, class@0x28, level@0x2b, pad to 0x40.
+/// Minimal .d2s: sig@0, version@4, expansion bit@0x24, class@0x28, level@0x2b, pad to 0x40.
 fn minimalD2s(buf: *[0x40]u8, name: []const u8, class_id: u8, level: u8) []const u8 {
     @memset(buf, 0);
     std.mem.writeInt(u32, buf[0..4], D2S_SIGNATURE, .little);
+    std.mem.writeInt(u32, buf[4..8], D2S_VERSION, .little);
     const n = @min(name.len, @as(usize, 15));
     @memcpy(buf[0x14..][0..n], name[0..n]);
     buf[0x24] = 0x20; // expansion
@@ -83,6 +86,7 @@ fn d2sWithProgression(buf: *[0x80]u8, name: []const u8, class_id: u8, level: u8,
 fn d2sWithExperience(buf: *[0x80]u8, name: []const u8, class_id: u8, level: u8, experience: u32) []const u8 {
     @memset(buf, 0);
     std.mem.writeInt(u32, buf[0..4], D2S_SIGNATURE, .little);
+    std.mem.writeInt(u32, buf[4..8], D2S_VERSION, .little);
     const n = @min(name.len, @as(usize, 15));
     @memcpy(buf[0x14..][0..n], name[0..n]);
     buf[0x24] = 0x20; // expansion
