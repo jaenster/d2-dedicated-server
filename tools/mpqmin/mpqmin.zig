@@ -71,6 +71,12 @@ const compression_pkware: u32 = 0x08;
 
 const gpa = std.heap.c_allocator;
 
+/// `--pkware`: compress every member the way the retail archives do, PKWARE implode, never zlib.
+/// libredivivus_server's Storm (built from the recovered source) fails on zlib-compressed members
+/// on Linux, and its data load halts ("line 1002") on archives this tool wrote with zlib; the same
+/// members imploded load. Game.exe's own Storm reads both.
+var pkware_only = false;
+
 /// The keep rule: extensions not paths, since tables/tiles/animation/string data live scattered
 /// under data\global and data\local, each a small format the server parses itself.
 ///   txt tbl        excel tables, string tables, font metrics
@@ -285,7 +291,7 @@ fn pack(src: HANDLE, dst_path: [*:0]const u8, wanted: ?*const std.StringHashMap(
         // Keep the source's own storage decisions. A member the game reads with an explode call is
         // one the game expects to be imploded, and re-compressing it as zlib would be a guess.
         const flags = (m.flags & carry_flags) | file_exists;
-        const compression: u32 = if (m.flags & file_implode != 0) compression_pkware else compression_zlib;
+        const compression: u32 = if (pkware_only or m.flags & file_implode != 0) compression_pkware else compression_zlib;
 
         var fh: HANDLE = null;
         if (!SFileCreateFile(dst, cname.ptr, @as(u64, m.time_hi) << 32 | m.time_lo, @intCast(data.len), m.locale, flags, &fh)) {
@@ -340,6 +346,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     while (true) {
         if (std.mem.eql(u8, first, "--ui")) {
             keep_ui = true;
+        } else if (std.mem.eql(u8, first, "--pkware")) {
+            pkware_only = true;
         } else if (std.mem.eql(u8, first, "--listfile")) {
             const p = it.next() orelse return usage();
             listfile = (gpa.dupeZ(u8, p) catch return 1).ptr;
@@ -378,7 +386,9 @@ fn usage() u8 {
         \\       mpqmin --keep <list> <src> <dst>      keep exactly the named members
         \\       mpqmin --listfile <f> ...             enumerate with an external listfile
         \\
-        \\  --ui  also keep the palette/font/cursor files a client-mode boot loads (macOS build)
+        \\  --ui      also keep the palette/font/cursor files a client-mode boot loads (macOS build)
+        \\  --pkware  compress every member with PKWARE implode, as the retail archives do; what
+        \\            libredivivus_server's Storm can read (it cannot read zlib members)
         \\
     , .{});
     return 2;
