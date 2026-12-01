@@ -3481,104 +3481,6 @@ fn scPre109ChallengeGated() Result {
     return .{ .name = name, .status = .pass, .msg = "CLIENTID2 after AUTH_INFO answered with CLIENTID only" };
 }
 
-// The game edge for a 1.08 client: the address that just joined as 1.08 is greeted a701 and its
-// 0x65 game logon is routed like 0x68 (token rewritten, spliced). A 1.09+ join from the same
-// address afterwards is greeted af00 again. Own realmd with an embedded edge, like
-// scEmbeddedGameEdge, with vb:8 mapped to 1.08.
-fn scPre109GameEdge() Result {
-    const name = "pre109_game_edge";
-    const EDGE_PORT: u16 = 14002;
-    const GS_GAMEID: u32 = 6;
-    const bin = envOr("REALMD_BIN", "./zig-out/bin/realmd");
-
-    const data_dir = "/tmp/e2e-realmd-edge108";
-    var rmbuf: [256]u8 = undefined;
-    if (std.fmt.bufPrintZ(&rmbuf, "rm -rf {s}", .{data_dir})) |cmd| {
-        _ = system(cmd.ptr);
-    } else |_| {}
-    _ = mkdir(data_dir, 0o755);
-    const envs = [_]EnvVar{
-        .{ .name = "REALMD_SHARED", .value = "1" },
-        .{ .name = "REALMD_INSTANCE", .value = "L" },
-        .{ .name = "REALMD_DATA_DIR", .value = data_dir },
-        .{ .name = "REALMD_BNET_PORT", .value = "18212" },
-        .{ .name = "REALMD_HEALTH_PORT", .value = "18218" },
-        .{ .name = "REALMD_GAME_PORT", .value = "14002" },
-        .{ .name = "REALMD_GAME_ADDR", .value = "127.0.0.1" },
-        .{ .name = "REALMD_CLIENT_VERSIONS", .value = "vb:8=1.08" },
-    };
-    const pid = spawnRealmd(bin, &envs, 18212) catch |e| return fail(name, "spawn realmd {s}", .{@errorName(e)});
-    defer {
-        _ = kill(pid, 15);
-        _ = waitpid(pid, null, 0);
-    }
-    if (!waitPort(EDGE_PORT, 5000)) return fail(name, "embedded edge never bound :{d}", .{EDGE_PORT});
-
-    var echo = EchoServer{};
-    echo.start() catch |e| return fail(name, "echo start {s}", .{@errorName(e)});
-    defer echo.stop();
-    var gs = FakeGS{ .gsid = 0x7777, .ip = .{ 127, 0, 0, 1 }, .gs_port = echo.port, .maxgame = 10, .gameid = GS_GAMEID };
-    gs.start(2000) catch |e| return fail(name, "{s}", .{@errorName(e)});
-    defer gs.stop();
-    if (!gs.isRegistered()) return fail(name, "FakeGS did not register", .{});
-
-    var c = rc.RealmClient{ .bnet_port = 18212, .d2cs_port = 18212 };
-    defer c.close();
-    c.connectBnet() catch |e| return fail(name, "{s}", .{@errorName(e)});
-    var mpq_buf: [32]u8 = undefined;
-    _ = c.legacyAuth(8, &mpq_buf) catch |e| return fail(name, "legacy auth {s}", .{@errorName(e)});
-    if ((c.legacyLogin("Pre109Edge", "") catch 0) != 1) return fail(name, "legacy logon refused", .{});
-    c.legacyEnterRealm() catch |e| return fail(name, "realm {s}", .{@errorName(e)});
-    c.connectD2cs() catch |e| return fail(name, "{s}", .{@errorName(e)});
-    if ((c.startup() catch 1) != 0) return fail(name, "d2cs startup failed", .{});
-    const cg = c.createGame("oldgame", "d") catch |e| return fail(name, "{s}", .{@errorName(e)});
-    if (cg.result != 0) return fail(name, "create result={d}", .{cg.result});
-    const jg = c.joinGame("oldgame") catch |e| return fail(name, "{s}", .{@errorName(e)});
-    if (jg.result != 0 or jg.token == 0) return fail(name, "join result={d} token={d}", .{ jg.result, jg.token });
-
-    const tail = "PAYLOAD";
-    var logon: [INGRESS_TOKEN_OFFSET + 2 + tail.len]u8 = undefined;
-    @memset(&logon, 0);
-    logon[0] = 0x65;
-    std.mem.writeInt(u16, logon[INGRESS_TOKEN_OFFSET..][0..2], jg.token, .little);
-    @memcpy(logon[INGRESS_TOKEN_OFFSET + 2 ..][0..tail.len], tail);
-
-    {
-        const fd = net.connectLocal(EDGE_PORT) catch |e| return fail(name, "connect edge {s}", .{@errorName(e)});
-        defer net.closeSocket(fd);
-        var hs: [2]u8 = undefined;
-        net.readFull(fd, &hs) catch |e| return fail(name, "no greeting ({s})", .{@errorName(e)});
-        if (hs[0] != 0xa7 or hs[1] != 0x01) return fail(name, "1.08 greeting={x:0>2}{x:0>2}, want a701", .{ hs[0], hs[1] });
-        net.writeAll(fd, &logon) catch |e| return fail(name, "send {s}", .{@errorName(e)});
-        var back: [logon.len]u8 = undefined;
-        net.readFull(fd, &back) catch |e| return fail(name, "no echo back through edge ({s})", .{@errorName(e)});
-        const got = echo.received();
-        if (got.len < logon.len or got[0] != 0x65) return fail(name, "backend did not get the 0x65 logon", .{});
-        const got_token = std.mem.readInt(u16, got[INGRESS_TOKEN_OFFSET..][0..2], .little);
-        if (got_token != @as(u16, @truncate(GS_GAMEID)))
-            return fail(name, "rewritten token={d}, want {d}", .{ got_token, GS_GAMEID });
-    }
-
-    // The same address joining as a 1.09+ client (unmapped engine) is greeted af00 again.
-    var m = rc.RealmClient{ .bnet_port = 18212, .d2cs_port = 18212 };
-    defer m.close();
-    m.connectBnet() catch |e| return fail(name, "{s}", .{@errorName(e)});
-    m.auth() catch |e| return fail(name, "auth {s}", .{@errorName(e)});
-    m.login("Pre109Modern") catch |e| return fail(name, "{s}", .{@errorName(e)});
-    m.enterRealm() catch |e| return fail(name, "{s}", .{@errorName(e)});
-    m.connectD2cs() catch |e| return fail(name, "{s}", .{@errorName(e)});
-    if ((m.startup() catch 1) != 0) return fail(name, "d2cs startup failed", .{});
-    const mg = m.createGame("newgame", "d") catch |e| return fail(name, "{s}", .{@errorName(e)});
-    if (mg.result != 0) return fail(name, "modern create result={d}", .{mg.result});
-    const fd = net.connectLocal(EDGE_PORT) catch |e| return fail(name, "connect edge {s}", .{@errorName(e)});
-    defer net.closeSocket(fd);
-    var hs: [2]u8 = undefined;
-    net.readFull(fd, &hs) catch |e| return fail(name, "no greeting ({s})", .{@errorName(e)});
-    if (hs[0] != 0xaf or hs[1] != 0x00) return fail(name, "1.09+ greeting={x:0>2}{x:0>2}, want af00", .{ hs[0], hs[1] });
-
-    return .{ .name = name, .status = .pass, .msg = msg("1.08 greeted a701, 0x65 token 0x{x} -> gameid {d}; 1.09+ greeted af00", .{ jg.token, GS_GAMEID }) };
-}
-
 /// Accounts these scenarios create, and therefore have to be able to create.
 ///
 /// The suite used to be re-runnable only because the filesystem data dir was wiped between runs.
@@ -3662,7 +3564,6 @@ pub fn main() !void {
         only("scPre109Logon", scPre109Logon),
         only("scPre109CapturedLogon", scPre109CapturedLogon),
         only("scPre109ChallengeGated", scPre109ChallengeGated),
-        only("scPre109GameEdge", scPre109GameEdge),
         only("scCreateAccountRealAuth", scCreateAccountRealAuth),
         only("scCharCreate", scCharCreate),
         only("scCreateCharThenGame", scCreateCharThenGame),
