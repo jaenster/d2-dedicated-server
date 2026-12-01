@@ -376,14 +376,15 @@ jobs:
         with:
           platforms: amd64
       - uses: docker/setup-buildx-action@v3
-      - name: install zig and StormLib
+      - name: install zig and what mpqmin links
         run: |
           curl -sSL --fail --retry 5 --retry-delay 3 --retry-all-errors \
             "https://ziglang.org/download/${ZIG_VERSION}/zig-$(uname -m)-linux-${ZIG_VERSION}.tar.xz" \
             | tar -xJ -C /opt
           echo "/opt/zig-$(uname -m)-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libstorm-dev
+          # mpqmin links StormLib (built by tools/redivivus-testdata.sh), zlib and bzip2.
+          sudo apt-get install -y --no-install-recommends zlib1g-dev libbz2-dev
       - name: fetch the pinned Redivivus server library
         env:
           GH_TOKEN: ${{ github.token }}
@@ -445,9 +446,13 @@ jobs:
             || sudo apt-get install -y --no-install-recommends wine wine32:i386
           wine --version
       - name: build the clientless
+        # Pinned: d2-clientless moved to Zig 0.17 (1d890a7, 2026-10-26) and this workflow builds
+        # with 0.16, so its head no longer compiles here. 025be6c is the last commit on 0.16. Move
+        # the pin with the Zig 0.17 move.
         run: |
-          git clone --depth 1 https://github.com/jaenster/d2-clientless.git
-          cd d2-clientless && zig build -Doptimize=ReleaseSafe
+          git clone https://github.com/jaenster/d2-clientless.git
+          cd d2-clientless && git checkout --detach 025be6ca7389bc8be5a8aeb3d0586305be5a237c
+          zig build -Doptimize=ReleaseSafe
       # The published tree per engine, named by the rows in deploy/e2e-engines.txt so this cannot
       # drift from what the run actually tests.
       - name: fetch the engine trees
