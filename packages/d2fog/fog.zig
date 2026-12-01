@@ -554,24 +554,34 @@ comptime {
     exportFastcall("FOG_IsExpansion", 0, fcIsExpansion);
 }
 
+/// A full circle is 512 steps: Fog looks the angle up as `T[i & 0x1ff]` for sine and
+/// `T[(i + 128) & 0x1ff]` for cosine, `T[i] = sin(2*pi*i/512)` (read off the 1.08 and 1.09d Fog
+/// exports and compared within 2e-7; the table here is computed, not copied).
+const sin_lut: [512]f32 = blk: {
+    @setEvalBranchQuota(100_000);
+    var t: [512]f32 = undefined;
+    for (&t, 0..) |*v, i| v.* = @floatCast(@sin(2.0 * std.math.pi * @as(f64, @floatFromInt(i)) / 512.0));
+    break :blk t;
+};
+
 /// stdcall, and it returns a float in ST(0). The index is a 16-bit angle but still occupies a full
-/// stack slot, so the callee cleanup is 4 either way.
+/// stack slot, so the callee cleanup is 4 either way. Called from the engine's movement and missile
+/// code thousands of times a second, so no trace here: returning 0 (and logging every call) left a
+/// game looping on a zero step and flooded the log.
 export fn FOG_Cos_LUT(index: i32) callconv(.winapi) f32 {
-    trace("FOG_Cos_LUT @10083");
-    _ = index;
-    return 0;
+    return sin_lut[@as(u32, @bitCast(index +% 128)) & 0x1ff];
 }
 
 export fn FOG_Sin_LUT(index: i32) callconv(.winapi) f32 {
-    trace("FOG_Sin_LUT @10084");
-    _ = index;
-    return 0;
+    return sin_lut[@as(u32, @bitCast(index)) & 0x1ff];
 }
 
-export fn FOG_Encode14BitsToString(chars: ?*[2]u16, value: u32) callconv(.winapi) void {
+/// Two bytes, seven bits each with the top bit set: low 7 bits first, then the next 7.
+export fn FOG_Encode14BitsToString(chars: ?*[2]u8, value: u32) callconv(.winapi) void {
     trace("FOG_Encode14BitsToString @10086");
-    _ = chars;
-    _ = value;
+    const c = chars orelse return;
+    c[0] = @as(u8, @truncate(value)) | 0x80;
+    c[1] = @as(u8, @truncate(value >> 7)) | 0x80;
 }
 
 /// `(void* pData, size_t dwSize)` — two args, not one value, and it is NOT a general-purpose hash.
