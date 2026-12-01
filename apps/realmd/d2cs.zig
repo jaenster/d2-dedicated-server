@@ -10,7 +10,6 @@ const log = @import("realm_infra").log;
 const proto = @import("proto.zig");
 const state = @import("state.zig");
 const store = @import("store.zig");
-const gameedge = @import("gameedge.zig");
 const version = @import("version.zig");
 const d2s = @import("d2s.zig");
 const fleet = @import("fleet.zig");
@@ -868,7 +867,6 @@ fn onCreateGame(c: *DConn, tag: []const u8, body: []const u8) void {
     // first one arriving again.
     const token = mintToken();
     _ = store.recordTokenRoute(token, rr.ip, rr.port, rr.gameid, route_ttl_s);
-    gameedge.noteClient(net.peerIp(c.fd), c.clientVersion());
     log.line(tag, "create game '{s}' (account={s}) -> gameid={d} token=0x{x} gs=0x{x}@{d}.{d}.{d}.{d}:{d}", .{ name, c.accountName(), rr.gameid, token, rr.gsid, rr.ip[0], rr.ip[1], rr.ip[2], rr.ip[3], rr.port });
     w.putU16(token); // game token (client presents this to the d2ingress)
     w.putU16(0); // unknown
@@ -1036,7 +1034,6 @@ fn onJoinGame(c: *DConn, tag: []const u8, body: []const u8) void {
     // share one public IP. (Source-IP recordRoute is no longer used by the gateway.)
     const token = mintToken();
     _ = store.recordTokenRoute(token, g.gs_ip, g.gs_port, g.gameid, route_ttl_s);
-    gameedge.noteClient(net.peerIp(c.fd), c.clientVersion());
     const advertised_ip = game_ip;
     log.line(tag, "join game '{s}' (account={s}) gameid={d} token=0x{x} gs={d}.{d}.{d}.{d} -> client dials {d}.{d}.{d}.{d}", .{ name, c.accountName(), g.gameid, token, g.gs_ip[0], g.gs_ip[1], g.gs_ip[2], g.gs_ip[3], advertised_ip[0], advertised_ip[1], advertised_ip[2], advertised_ip[3] });
     w.putU16(token); // game token
