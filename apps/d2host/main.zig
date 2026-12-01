@@ -2002,11 +2002,15 @@ fn createGame(comptime version: d2version.Version, d2game: HMODULE) !void {
                 // The heartbeat's own answer IS readiness: a server the store did not accept is
                 // one no game can be routed to, and saying so is the whole difference between
                 // this and a TCP probe.
-                health.published = store.putHeartbeat(gsid, public_ip, public_port, max_games, live_games, live_games >= max_games, 90, gs_labels);
-                // Once, as soon as the store answers: a server that just started hosts nothing, so
-                // the realm expires every game record still naming this gsid (ADDRINFO). Without it
-                // games from before a restart stay listed for hours and nobody can join them.
-                if (health.published and !boot_announced) boot_announced = announceBoot();
+                //
+                // The start is announced before the first heartbeat: a server that just started
+                // hosts nothing, so the realm expires every game record still naming this gsid
+                // (ADDRINFO). Without it games from before a restart stay listed for hours and
+                // nobody can join them. Announcing first queues it before any route to this server
+                // exists, the order the native server uses too, and a retried announcement cannot
+                // delist a game this run created: nothing is published until it has gone out.
+                if (!boot_announced) boot_announced = announceBoot();
+                health.published = boot_announced and store.putHeartbeat(gsid, public_ip, public_port, max_games, live_games, live_games >= max_games, 90, gs_labels);
             }
         }
         // The stack pointer across the network pump. A callback whose declared arity does not match
