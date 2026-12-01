@@ -218,6 +218,7 @@ pub fn run(init: std.process.Init.Minimal) !void {
         bncs.trace_packets = true; // hexdump the BNCS client stream
         d2cs.trace_packets = true; // and the MCP client stream
     }
+    if (getenv("REALMD_PRE109_GAME_EDGE") != null) gameedge.pre109 = true; // greet 1.07-1.09 clients a7 01 at the embedded edge
     if (getenv("REALMD_MODERN_CHALLENGE") != null) bncs.modern_challenge = true; // CheckRevision.mpq+base64 (clientless probe)
     // Which engine each client build is. Only matters on a realm hosting more than one; an
     // unmapped client resolves to no engine, which constrains nothing.

@@ -20,6 +20,11 @@ const Lock = @import("realm_infra").lock.Lock;
 /// address moments earlier, so d2cs notes which engine that address runs (`noteClient`). An
 /// address not noted, and every 1.10+ client, gets 0xAF00 as before. Two clients of different
 /// engines behind one address: the last create/join wins.
+///
+/// All of it is off unless the realm hosts pre-1.10 clients (`REALMD_PRE109_GAME_EDGE`): without
+/// it nothing is noted, every connection is greeted 0xAF00, only 0x68 is a logon and the engine's
+/// greeting is always stripped, so the edge is byte for byte what it was.
+pub var pre109 = false;
 const greeting_legacy = [_]u8{ 0xa7, 0x01 };
 const greeting_modern = [_]u8{ 0xaf, 0x00 };
 const Seen = struct { ip: [4]u8 = .{ 0, 0, 0, 0 }, legacy: bool = false };
@@ -28,7 +33,7 @@ var seen_next: usize = 0;
 var seen_lock: Lock = .{};
 
 pub fn noteClient(ip: [4]u8, engine: []const u8) void {
-    if (engine.len == 0 or std.mem.eql(u8, &ip, &[_]u8{ 0, 0, 0, 0 })) return;
+    if (!pre109 or engine.len == 0 or std.mem.eql(u8, &ip, &[_]u8{ 0, 0, 0, 0 })) return;
     const legacy = legacyEngine(engine);
     seen_lock.lock();
     defer seen_lock.unlock();
@@ -46,6 +51,7 @@ fn legacyEngine(engine: []const u8) bool {
 }
 
 fn legacyAddress(ip: [4]u8) bool {
+    if (!pre109) return false;
     seen_lock.lock();
     defer seen_lock.unlock();
     for (seen) |e| if (std.mem.eql(u8, &e.ip, &ip)) return e.legacy;
@@ -76,7 +82,7 @@ pub fn handle(fd: net.Socket, tag: []const u8) void {
         if (n == 0) return;
         len += n;
     }
-    if (buf[0] != GAMELOGON_ID and buf[0] != GAMELOGON_LEGACY_ID) {
+    if (buf[0] != GAMELOGON_ID and !(pre109 and buf[0] == GAMELOGON_LEGACY_ID)) {
         log.line(tag, "game edge: first byte 0x{x:0>2} is no GAMELOGON (0x68, or 0x65 before 1.10), dropping", .{buf[0]});
         return;
     }
@@ -119,7 +125,17 @@ fn greetingStripLen(buf: []const u8) usize {
     return if (n <= buf.len) n else 0;
 }
 
+test "without the pre-1.09 setting no address is noted" {
+    pre109 = false;
+    noteClient(.{ 192, 0, 2, 9 }, "1.08");
+    pre109 = true;
+    defer pre109 = false;
+    try std.testing.expect(!legacyAddress(.{ 192, 0, 2, 9 }));
+}
+
 test "only a 1.07-1.09 client's address is greeted a7 01" {
+    pre109 = true;
+    defer pre109 = false;
     noteClient(.{ 192, 0, 2, 1 }, "1.08");
     noteClient(.{ 192, 0, 2, 2 }, "1.13c");
     noteClient(.{ 192, 0, 2, 3 }, "1.09d");
