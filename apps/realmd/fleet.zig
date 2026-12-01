@@ -260,6 +260,29 @@ fn extPickGs(req: CreateRequest) ?u32 {
     return chosen;
 }
 
+/// How long a create waits for a full fleet to free a slot before the player is told it is full.
+///
+/// A player who leaves a game and makes the next one at once reaches the realm before the game
+/// server has published the slot that leave frees: the server only learns of the leave from the
+/// same client, a few milliseconds later, and then has to close the game and say so. Without the
+/// wait, every player on a full server who goes straight into a new game is told the realm is
+/// full while the slot is a heartbeat away.
+pub const capacity_wait_us: u32 = 3_000_000;
+const capacity_poll_us: u32 = 100_000;
+
+/// Whether a create that found no room should look again: only when the fleet is FULL (not empty,
+/// not refusing), and only until `capacity_wait_us` has gone. Sleeps one poll when it says yes.
+fn waitForCapacity(why: CreateFailure, waited_us: *u32) bool {
+    if (!shouldWaitForCapacity(why, waited_us.*)) return false;
+    _ = usleep(capacity_poll_us);
+    waited_us.* += capacity_poll_us;
+    return true;
+}
+
+pub fn shouldWaitForCapacity(why: CreateFailure, waited_us: u32) bool {
+    return why == .all_full and waited_us < capacity_wait_us;
+}
+
 /// Route a game create to a server that can host it: whichever one an extension names, else the
 /// least-loaded with room. Null if none could.
 pub fn createGameRouted(req: CreateRequest) ?CreateResult {
@@ -275,11 +298,16 @@ pub fn createGameRouted(req: CreateRequest) ?CreateResult {
     // down) is never the final answer while another could host the game.
     var tried: Tried = .{};
     var refused_any = false;
+    var waited_us: u32 = 0;
     while (attempts < max_gs) : (attempts += 1) {
         const gsid = ext_pick orelse stockPick(req.version, tried.slice()) orelse {
             // Nothing has room. Which answer that is depends on whether anything refused, and
             // whether there is a fleet at all; the player is told something different for each.
             last_create_failure = if (refused_any) .refused else if (registeredCount() > 0) .all_full else .no_gs;
+            if (waitForCapacity(last_create_failure, &waited_us)) {
+                attempts -|= 1; // a wait is not an attempt on a server
+                continue;
+            }
             return null;
         };
         ext_pick = null;
@@ -510,6 +538,15 @@ test "classify: only a taken name is final; a refusal or silence moves on to the
     try t.expectEqual(Disposition.refused, classify(true, 0, 0, false));
     // no answer at all is its own case
     try t.expectEqual(Disposition.silent, classify(false, 0, 1, true));
+}
+
+test "a full fleet is waited on briefly; an empty or refusing one is not" {
+    try std.testing.expect(shouldWaitForCapacity(.all_full, 0));
+    try std.testing.expect(shouldWaitForCapacity(.all_full, capacity_wait_us - 1));
+    try std.testing.expect(!shouldWaitForCapacity(.all_full, capacity_wait_us));
+    try std.testing.expect(!shouldWaitForCapacity(.no_gs, 0));
+    try std.testing.expect(!shouldWaitForCapacity(.refused, 0));
+    try std.testing.expect(!shouldWaitForCapacity(.name_taken, 0));
 }
 
 test "Tried: remembers each server once and keeps the order" {
