@@ -253,8 +253,6 @@ pub const State = struct {
         return false;
     }
 
-    /// Take `n` off a game's count, for joins the realm counted ahead of the server that never
-    /// completed. Never goes below zero.
     /// Add `n` to a game's count, for a join counted ahead of the server. A game that has closed
     /// meanwhile stays closed: only a listed game is counted.
     pub fn bumpGamePlayers(st: *State, gameid: u32, n: u16) void {
@@ -272,6 +270,8 @@ pub const State = struct {
         }
     }
 
+    /// Take `n` off a game's count, for joins the realm counted ahead of the server that never
+    /// completed. Never goes below zero.
     pub fn dropGamePlayers(st: *State, gameid: u32, n: u16) void {
         if (shared) {
             _ = store.dropGamePlayers(gameid, n);
