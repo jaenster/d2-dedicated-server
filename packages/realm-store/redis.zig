@@ -3576,6 +3576,44 @@ test "a game record carries its cap after the description, and a full game's rec
     try std.testing.expectEqualStrings("a b", g.desc());
 }
 
+fn testIntReply(args: []const []const u8) i64 {
+    const s = acquire();
+    defer release(s);
+    var r: Reader = undefined;
+    const rep = command(s, &r, args) orelse return -1;
+    return switch (rep) {
+        .int => |n| n,
+        else => -1,
+    };
+}
+
+test "closing a game by name takes it off the list and out of its indexes" {
+    try testRedis();
+    defer removeGameById(0x7e58);
+    try std.testing.expect(registerGame("Admin Close", 0x7e58, .{ 10, 0, 0, 1 }, 4000, 9, 1, 0, 0, "", "d", 8, 60));
+    try std.testing.expect(findGame("admin close") != null);
+
+    // An admin close names the game, folded the way it was listed.
+    try std.testing.expect(removeGameByName("Admin Close"));
+    try std.testing.expect(findGame("admin close") == null);
+    try std.testing.expectEqual(@as(i64, 0), testIntReply(&.{ "SISMEMBER", prefix ++ "games", "admin close" }));
+    try std.testing.expectEqual(@as(i64, 0), testIntReply(&.{ "EXISTS", prefix ++ "game:byid:7e58" }));
+    try std.testing.expectEqual(@as(i64, 0), testIntReply(&.{ "SISMEMBER", prefix ++ "game:bygs:9", "admin close" }));
+    // Nothing left to close the second time.
+    try std.testing.expect(!removeGameByName("Admin Close"));
+}
+
+test "closing a game by name leaves an id index that a newer game took over" {
+    try testRedis();
+    defer removeGameById(0x7e59);
+    try std.testing.expect(registerGame("Old Name", 0x7e59, .{ 10, 0, 0, 1 }, 4000, 9, 1, 0, 0, "", "d", 8, 60));
+    try std.testing.expect(registerGame("New Name", 0x7e59, .{ 10, 0, 0, 1 }, 4000, 9, 1, 0, 0, "", "d", 8, 60));
+
+    try std.testing.expect(removeGameByName("Old Name"));
+    try std.testing.expect(findGame("new name") != null);
+    try std.testing.expectEqual(@as(i64, 1), testIntReply(&.{ "EXISTS", prefix ++ "game:byid:7e59" }));
+}
+
 test "the last seat goes to one join only" {
     try testRedis();
     const gid: u32 = 90_210;
