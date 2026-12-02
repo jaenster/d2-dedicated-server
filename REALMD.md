@@ -56,6 +56,13 @@ to it. See [`docs/redis.md`](docs/redis.md).
 | `REALMD_LOG_JSON` | off | structured JSON logs to stdout (for Loki) |
 | `REALMD_CAPTURE` | off | hexdump raw bytes instead of speaking the protocol |
 
+Clients before 1.10 (1.07, 1.08 and a genuine 1.09, version byte 9 or lower) are told to version
+with `IX86ver1.mpq` instead of `ver-IX86-1.mpq`, and fetch it over BNFTP from
+`$REALMD_DATA_DIR/bnftp/`. It is not part of the image: build and place it with
+`tools/vermpq/build-legacy.sh <data dir>` (needs StormLib). Without it those clients stop at the
+version check. They also fetch `bnserver-D2DV.ini` and `tos-unicode_<LANG>.txt` from the same
+directory; a 1.08 client without the ToS file crashes when it opens "create account".
+
 ## Build & run
 ```sh
 zig build realmd              # build + run (native)
