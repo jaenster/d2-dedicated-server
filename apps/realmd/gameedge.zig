@@ -19,7 +19,9 @@ const Lock = @import("realm_infra").lock.Lock;
 /// client's D2Net is the same. The MCP create/join that hands out the token comes from the same
 /// address moments earlier, so d2cs notes which engine that address runs (`noteClient`). An
 /// address not noted, and every 1.10+ client, gets 0xAF00 as before. Two clients of different
-/// engines behind one address: the last create/join wins.
+/// engines behind one address: the last create/join wins. A client whose version the realm maps
+/// to no engine counts as 1.10+ (pre-1.10 clients are only told apart by that mapping), so its
+/// create/join clears a legacy note on its address instead of leaving it in place.
 ///
 /// All of it is off unless the realm hosts pre-1.10 clients (`REALMD_PRE109_GAME_EDGE`): without
 /// it nothing is noted, every connection is greeted 0xAF00, only 0x68 is a logon and the engine's
@@ -33,7 +35,7 @@ var seen_next: usize = 0;
 var seen_lock: Lock = .{};
 
 pub fn noteClient(ip: [4]u8, engine: []const u8) void {
-    if (!pre109 or engine.len == 0 or std.mem.eql(u8, &ip, &[_]u8{ 0, 0, 0, 0 })) return;
+    if (!pre109 or std.mem.eql(u8, &ip, &[_]u8{ 0, 0, 0, 0 })) return;
     const legacy = legacyEngine(engine);
     seen_lock.lock();
     defer seen_lock.unlock();
@@ -41,6 +43,8 @@ pub fn noteClient(ip: [4]u8, engine: []const u8) void {
         e.legacy = legacy;
         return;
     };
+    // An address not noted already reads as 1.10+, so a modern client takes no slot.
+    if (!legacy) return;
     seen[seen_next] = .{ .ip = ip, .legacy = legacy };
     seen_next = (seen_next + 1) % seen.len;
 }
@@ -147,6 +151,17 @@ test "only a 1.07-1.09 client's address is greeted a7 01" {
     try std.testing.expect(!legacyAddress(.{ 192, 0, 2, 4 })); // never seen
     noteClient(.{ 192, 0, 2, 1 }, "1.14d"); // the same address, now on a 1.14d client
     try std.testing.expect(!legacyAddress(.{ 192, 0, 2, 1 }));
+}
+
+test "a client with no mapped engine clears its address's legacy note" {
+    pre109 = true;
+    defer pre109 = false;
+    noteClient(.{ 192, 0, 2, 5 }, "1.08");
+    try std.testing.expect(legacyAddress(.{ 192, 0, 2, 5 }));
+    noteClient(.{ 192, 0, 2, 5 }, "");
+    try std.testing.expect(!legacyAddress(.{ 192, 0, 2, 5 }));
+    noteClient(.{ 192, 0, 2, 6 }, ""); // never noted: still reads as 1.10+
+    try std.testing.expect(!legacyAddress(.{ 192, 0, 2, 6 }));
 }
 
 test "greetingStripLen: the engine's greeting is dropped, its payload kept" {
