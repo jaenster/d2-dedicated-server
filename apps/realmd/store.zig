@@ -440,6 +440,56 @@ pub fn accountIsAdmin(name: []const u8) bool {
     return pg.accountIsAdmin(name);
 }
 
+// moderation (durable)
+
+pub const AccountFlags = pg.AccountFlags;
+
+/// Admin flag, chat-operator flag and ban of one account in one read; null if there is no such
+/// account (or the store is away). The ban reason lands in `reason_out`.
+pub fn accountFlags(name: []const u8, reason_out: []u8, reason_len: *usize) ?AccountFlags {
+    return pg.accountFlags(name, reason_out, reason_len);
+}
+
+/// Whether a ban is in force at `now` (unix seconds). Pure so it can be tested without a store:
+/// 0 means no end, and a ban whose end has passed is over even though its row is still there.
+pub fn banActive(ban_until: ?i64, now: i64) bool {
+    const u = ban_until orelse return false;
+    return u == 0 or u > now;
+}
+
+/// The reason an account may not log on, copied into `out`, or null when it may. A store that does
+/// not answer lets the player in: a Postgres outage is not a reason to lock out the whole realm,
+/// and the password check right before this one has already failed closed.
+pub fn activeBan(name: []const u8, now: i64, out: []u8) ?[]const u8 {
+    var n: usize = 0;
+    const f = pg.accountFlags(name, out, &n) orelse return null;
+    if (!banActive(f.ban_until, now)) return null;
+    return out[0..n];
+}
+
+/// Ban (`until` 0 = no end, else the unix second it lifts) or, with null, unban. False if there is
+/// no such account.
+pub fn setBan(name: []const u8, until: ?i64, reason: []const u8) bool {
+    return pg.setBan(name, until, reason);
+}
+
+pub fn setChatOp(name: []const u8, op: bool) bool {
+    return pg.setChatOp(name, op);
+}
+
+pub fn accountIsChatOp(name: []const u8) bool {
+    return pg.accountIsChatOp(name);
+}
+
+/// A realm-wide setting, null when never written (the caller's default applies).
+pub fn getSetting(key: []const u8, out: []u8) ?usize {
+    return pg.getSetting(key, out);
+}
+
+pub fn setSetting(key: []const u8, value: []const u8) bool {
+    return pg.setSetting(key, value);
+}
+
 /// BNFTP assets (the version-check MPQ, the banner ad) — read-only image content, so a file is
 /// the right place for them and there is nothing to keep in sync.
 pub fn getBnftp(filename: []const u8, out: []u8) ?[]const u8 {
@@ -920,6 +970,28 @@ pub fn chatPop(instance: u32, out: []u8) ?usize {
     return redis.chatPop(instance, out);
 }
 
+// who is logged on (cross-instance); see online.zig
+
+/// How long a published logged-on list survives without a refresh — the chat roster's lifetime,
+/// because the same loop refreshes both.
+pub const online_ttl_s: u32 = chat_member_ttl_s;
+
+pub fn onlinePut(instance: u32, field: []const u8, rec: []const u8) bool {
+    return redis.onlinePut(instance, field, rec, online_ttl_s);
+}
+
+pub fn onlineDel(instance: u32, field: []const u8) void {
+    redis.onlineDel(instance, field);
+}
+
+pub fn onlineReplace(instance: u32, fields: []const []const u8, recs: []const []const u8) bool {
+    return redis.onlineReplace(instance, fields, recs, online_ttl_s);
+}
+
+pub fn onlineAll(ctx: anytype, cb: *const fn (@TypeOf(ctx), []const u8) void) usize {
+    return redis.onlineAll(ctx, cb);
+}
+
 fn setName(n: *Name, v: []const u8) void {
     @memcpy(n.buf[0..v.len], v);
     n.len = @intCast(v.len);
@@ -951,4 +1023,12 @@ test "mergeOldestFirst drops the newest when the list is full" {
     try std.testing.expectEqual(@as(usize, 2), n);
     try std.testing.expectEqualStrings("A", names[0].slice());
     try std.testing.expectEqualStrings("B", names[1].slice());
+}
+
+test "a ban is in force until it ends, and a zero end never comes" {
+    try std.testing.expect(!banActive(null, 1000));
+    try std.testing.expect(banActive(0, 1000));
+    try std.testing.expect(banActive(1001, 1000));
+    try std.testing.expect(!banActive(1000, 1000));
+    try std.testing.expect(!banActive(5, 1000));
 }

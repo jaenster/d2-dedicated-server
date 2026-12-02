@@ -17,6 +17,8 @@ test {
     _ = @import("d2cs.zig");
     _ = @import("bncs.zig");
     _ = @import("chat.zig");
+    _ = @import("online.zig");
+    _ = @import("motd.zig");
     _ = @import("gameedge.zig");
     _ = @import("metrics.zig");
     // Shared infrastructure every listener sits on.

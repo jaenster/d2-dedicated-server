@@ -18,6 +18,8 @@ const guilds = @import("guilds.zig");
 const hook = @import("hook.zig");
 const metrics = @import("metrics.zig");
 const ladder_list = @import("ladder.zig");
+const online = @import("online.zig");
+const motd = @import("motd.zig");
 
 extern "c" fn time(t: ?*c_long) c_long; // POSIX seconds-since-epoch, for the .d2s create time
 
@@ -261,6 +263,7 @@ pub fn handleFrom(fd: net.Socket, tag: []const u8, initial: []const u8) void {
 fn serve(fd: net.Socket, tag: []const u8, initial: []const u8, proto_consumed: bool) void {
     var c = DConn{ .fd = fd };
     defer flushOut(&c); // no exit path may strand queued packets
+    defer online.remove(fd); // a kick closes this connection too; it must not outlive it on the list
     log.line(tag, "client connected", .{});
     metrics.connectionOpened(.mcp);
     defer {
@@ -377,6 +380,7 @@ fn onStartup(c: *DConn, tag: []const u8, body: []const u8) void {
         @memcpy(c.client_version[0..v.len], v);
         result = 0x00;
         metrics.logon(.mcp_session_ok);
+        online.add(c.fd, .mcp, acct, v);
         log.line(tag, "startup session={d} -> account={s} engine={s}", .{ sid, acct, v });
     } else {
         metrics.logon(.mcp_session_unknown_session);
@@ -1190,9 +1194,6 @@ fn onGameList(c: *DConn, tag: []const u8, body: []const u8) void {
     finish(c, &tw);
 }
 
-// Message-of-the-day shown in the chat window after entering the realm. Settable so
-// a deployment can override it; defaults to a neutral welcome.
-pub var motd: []const u8 = "Welcome to the realm.";
 
 // MCP_CHARDELETE (0x0a). Request: u16 reqid, cstr charname. Removes the .d2s from the
 // durable store (fs/redis/pg — works in shared/multi-instance mode). Reply: u16 reqid
@@ -1294,11 +1295,14 @@ fn onGameInfo(c: *DConn, tag: []const u8, body: []const u8) void {
 // chat (Incoming0x12 reads the message at pBytes+2).
 fn onMotd(c: *DConn, tag: []const u8, body: []const u8) void {
     _ = body;
-    log.line(tag, "motd -> '{s}'", .{motd});
+    // The same text SID_NEWS_INFO answers with: one message of the day, wherever it is asked for.
+    var mb: [motd.max_len]u8 = undefined;
+    const text = motd.news(&mb);
+    log.line(tag, "motd -> '{s}'", .{text});
     var buf: [256]u8 = undefined;
     var w = startPacket(&buf, MCP_MOTD);
     w.putU8(0); // body[0] pad; message begins at body[1] (client reads pBytes+2)
-    w.putStr(motd);
+    w.putStr(text);
     finish(c, &w);
 }
 

@@ -3242,6 +3242,126 @@ pub fn chatPop(instance: u32, out: []u8) ?usize {
     };
 }
 
+// who is logged on (cross-instance)
+//
+// Chat publishes the people in a channel or a game. That is not everyone who is logged on: a player
+// on the character screen holds a realm connection and is in no room at all, and an operator asking
+// who is online — or reaching for a kick — means them too. So each instance also publishes its
+// logged-on connections, one hash per instance, and the hash expires as a whole when the instance
+// stops refreshing it: an instance that died takes its players off the list with it, instead of
+// leaving ghosts nobody can kick.
+//
+// The records are opaque here, as chat's are.
+
+fn onlineKey(buf: []u8, instance: u32) ?[]const u8 {
+    return std.mem.print(buf, prefix ++ "online:{x}", .{instance}) catch null;
+}
+
+/// Publish one connection. `field` identifies it within the instance (the socket), so a second
+/// connection of the same player is a second row rather than an overwrite.
+pub fn onlinePut(instance: u32, field: []const u8, rec: []const u8, ttl_s: u32) bool {
+    var kb: [64]u8 = undefined;
+    const key = onlineKey(&kb, instance) orelse return false;
+    var pb: [16]u8 = undefined;
+    const px = std.mem.print(&pb, "{d}", .{@as(u64, ttl_s) * 1000}) catch return false;
+    const s = acquire();
+    defer release(s);
+    var r: Reader = undefined;
+    return pipeline(s, &r, &.{
+        &.{ "HSET", key, field, rec },
+        &.{ "PEXPIRE", key, px },
+    });
+}
+
+pub fn onlineDel(instance: u32, field: []const u8) void {
+    var kb: [64]u8 = undefined;
+    const key = onlineKey(&kb, instance) orelse return;
+    const s = acquire();
+    defer release(s);
+    var r: Reader = undefined;
+    _ = command(s, &r, &.{ "HDEL", key, field });
+}
+
+/// Replace everything an instance has published with exactly `fields`/`recs`, and re-arm the
+/// expiry. Whole rather than field by field because a removal that failed (redis briefly away
+/// while a player logged off) would otherwise leave that row until the instance itself went.
+pub const online_replace_script =
+    \\redis.call('DEL', KEYS[1])
+    \\for i = 2, #ARGV, 2 do redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1]) end
+    \\if #ARGV > 1 then redis.call('PEXPIRE', KEYS[1], ARGV[1]) end
+    \\return 1
+;
+
+pub const online_max_rows = 2048;
+
+pub fn onlineReplace(instance: u32, fields: []const []const u8, recs: []const []const u8, ttl_s: u32) bool {
+    if (fields.len != recs.len or fields.len > online_max_rows) return false;
+    var kb: [64]u8 = undefined;
+    const key = onlineKey(&kb, instance) orelse return false;
+    var pb: [16]u8 = undefined;
+    const px = std.mem.print(&pb, "{d}", .{@as(u64, ttl_s) * 1000}) catch return false;
+    var args: [5 + 2 * online_max_rows][]const u8 = undefined;
+    args[0] = "EVAL";
+    args[1] = online_replace_script;
+    args[2] = "1";
+    args[3] = key;
+    args[4] = px;
+    var n: usize = 5;
+    for (fields, recs) |f, v| {
+        args[n] = f;
+        args[n + 1] = v;
+        n += 2;
+    }
+    const s = acquire();
+    defer release(s);
+    var r: Reader = undefined;
+    const rep = command(s, &r, args[0..n]) orelse return false;
+    return rep != .err;
+}
+
+/// Every published connection on every instance, as one flat list of records. A script so the
+/// scan and the reads are one round trip; the realm is small enough that the whole list fits one
+/// reply, and an admin page is the only thing that asks.
+pub const online_all_script =
+    \\local out = {}
+    \\local cur = '0'
+    \\repeat
+    \\  local res = redis.call('SCAN', cur, 'MATCH', ARGV[1] .. 'online:*', 'COUNT', 200)
+    \\  cur = res[1]
+    \\  for _, k in ipairs(res[2]) do
+    \\    for _, v in ipairs(redis.call('HVALS', k)) do out[#out + 1] = v end
+    \\  end
+    \\until cur == '0'
+    \\return out
+;
+
+/// `cb` sees each record once; the slice is only valid for that call.
+pub fn onlineAll(ctx: anytype, cb: *const fn (@TypeOf(ctx), []const u8) void) usize {
+    const s = acquire();
+    defer release(s);
+    var r: Reader = undefined;
+    const rep = command(s, &r, &.{ "EVAL", online_all_script, "0", prefix }) orelse return 0;
+    const count = switch (rep) {
+        .array_len => |n| if (n <= 0) return 0 else @as(usize, @intCast(n)),
+        else => return 0,
+    };
+    var n: usize = 0;
+    for (0..count) |_| {
+        const er = readReply(&r) orelse {
+            dropConn(s);
+            return n;
+        };
+        switch (er) {
+            .bulk => |b| if (b) |v| {
+                cb(ctx, v);
+                n += 1;
+            },
+            else => {},
+        }
+    }
+    return n;
+}
+
 // Tests that need a real redis run only when REALM_TEST_REDIS names one (host:port), and only against
 // a server that carries the marker key below, so that a test never writes into a realm's own redis.
 // Create the marker on a throwaway server with: SET realmd:test-instance 1
@@ -3717,4 +3837,39 @@ test "the last seat goes to one join only" {
     try std.testing.expectEqual(SeatResult.full, addGameChar(gid, "c", "Three", 2));
     // A character already seated is not counted against itself.
     try std.testing.expectEqual(SeatResult.taken, addGameChar(gid, "a", "One", 2));
+}
+
+test "an instance's logged-on list is replaced whole and read back across instances" {
+    try testRedis();
+    const a: u32 = 0x7e570001;
+    const b: u32 = 0x7e570002;
+    try std.testing.expect(onlineReplace(a, &.{ "1", "2" }, &.{ "a-one", "a-two" }, 30));
+    try std.testing.expect(onlinePut(b, "9", "b-nine", 30));
+    // A replace drops what is not in it: the row a failed removal would have left behind.
+    try std.testing.expect(onlineReplace(a, &.{"2"}, &.{"a-two"}, 30));
+    const Seen = struct {
+        a_one: bool = false,
+        a_two: bool = false,
+        b_nine: bool = false,
+        fn each(self: *@This(), rec: []const u8) void {
+            if (std.mem.eql(u8, rec, "a-one")) self.a_one = true;
+            if (std.mem.eql(u8, rec, "a-two")) self.a_two = true;
+            if (std.mem.eql(u8, rec, "b-nine")) self.b_nine = true;
+        }
+    };
+    var seen = Seen{};
+    _ = onlineAll(&seen, Seen.each);
+    try std.testing.expect(!seen.a_one);
+    try std.testing.expect(seen.a_two);
+    try std.testing.expect(seen.b_nine);
+
+    onlineDel(b, "9");
+    seen = .{};
+    _ = onlineAll(&seen, Seen.each);
+    try std.testing.expect(!seen.b_nine);
+    // An instance with nobody left publishes an empty list, which removes it.
+    try std.testing.expect(onlineReplace(a, &.{}, &.{}, 30));
+    seen = .{};
+    _ = onlineAll(&seen, Seen.each);
+    try std.testing.expect(!seen.a_two);
 }

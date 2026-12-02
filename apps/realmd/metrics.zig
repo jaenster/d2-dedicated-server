@@ -20,10 +20,13 @@ pub const Logon = enum {
     password_ok,
     password_bad_password,
     password_no_account,
+    /// The password was right and the account is banned.
+    password_banned,
     /// SID_LOGONRESPONSE2 decided by an extension's `authenticate` (a launcher ticket, say).
     extension_ok,
     extension_bad_password,
     extension_no_account,
+    extension_banned,
     /// MCP_STARTUP presenting the session SID_LOGONREALMEX handed out.
     mcp_session_ok,
     mcp_session_unknown_session,

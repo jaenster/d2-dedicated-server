@@ -13,6 +13,14 @@
 //!                            -> put a save on an account; unset modes follow the account's newest
 //!                               character of the same expansion type, never the uploaded save
 //!   POST /admin/chars/set-ladder {"account","char","ladder":bool[,"force":true]} -> flip ladder
+//!   GET  /admin/online       who is logged on, on every instance (account, character, channel, game)
+//!   POST /admin/kick         {"account"} -> close every realm connection it holds, on any instance
+//!   POST /admin/ban          {"account"[,"reason","minutes"]} -> refuse its logons, and kick it
+//!   POST /admin/unban        {"account"}
+//!   POST /admin/accounts/chat-op {"name","chat_op":bool} -> the operator badge in chat
+//!   GET  /admin/motd         {"motd","channel_motd"}
+//!   POST /admin/motd         {["motd"][,"channel_motd"]} -> change either, live, on every instance
+//!   POST /admin/announce     {"text"} -> one server-wide line to everyone in chat or in a game
 //!
 //! This listener is only reachable inside the cluster (ClusterIP, no ingress) and every call needs
 //! the admin token; nothing a player or a Discord command can reach calls into it.
@@ -24,6 +32,10 @@ const store = @import("store.zig");
 const xsha1 = @import("libd2").bnet.xsha1;
 const log = @import("realm_infra").log;
 const d2s = @import("d2s.zig");
+const online = @import("online.zig");
+const chat = @import("chat.zig");
+const motd = @import("motd.zig");
+const bncs = @import("bncs.zig");
 
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const b64 = std.base64.url_safe_no_pad;
@@ -362,6 +374,28 @@ pub fn handle(fd: net.Socket, method: []const u8, path: []const u8, req: []const
     } else if (std.mem.eql(u8, p, "/admin/chars/copy")) {
         if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
         return charsCopy(fd, req);
+    } else if (std.mem.eql(u8, p, "/admin/online")) {
+        if (!is_get) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+        return onlineList(fd);
+    } else if (std.mem.eql(u8, p, "/admin/kick")) {
+        if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+        return kick(fd, req, auth.?.name);
+    } else if (std.mem.eql(u8, p, "/admin/ban")) {
+        if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+        return ban(fd, req, auth.?.name);
+    } else if (std.mem.eql(u8, p, "/admin/unban")) {
+        if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+        return unban(fd, req, auth.?.name);
+    } else if (std.mem.eql(u8, p, "/admin/accounts/chat-op")) {
+        if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+        return setChatOpEndpoint(fd, req, auth.?.name);
+    } else if (std.mem.eql(u8, p, "/admin/motd")) {
+        if (is_get) return motdGet(fd);
+        if (is_post) return motdSet(fd, req, auth.?.name);
+        return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+    } else if (std.mem.eql(u8, p, "/admin/announce")) {
+        if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+        return announce(fd, req, auth.?.name);
     }
     return respond(fd, not_found, "{\"error\":\"not found\"}");
 }
@@ -488,14 +522,31 @@ fn games(fd: net.Socket) void {
 fn accountsList(fd: net.Socket) void {
     var names: [256][32]u8 = undefined;
     const n = store.listAccounts(&names);
-    var buf: [8192]u8 = undefined;
+    var buf: [65536]u8 = undefined;
     var w: usize = 0;
     const head = "{\"accounts\":[";
     @memcpy(buf[0..head.len], head);
     w = head.len;
+    const now: i64 = time(null);
     for (names[0..n], 0..) |nm, i| {
         const name = std.mem.sliceTo(&nm, 0);
-        const seg = std.mem.print(buf[w..], "{s}{{\"name\":\"{s}\",\"admin\":{}}}", .{ if (i == 0) "" else ",", name, store.accountIsAdmin(name) }) catch break;
+        var rb: [128]u8 = undefined;
+        var rl: usize = 0;
+        const f = store.accountFlags(name, &rb, &rl) orelse store.AccountFlags{};
+        var eb: [256]u8 = undefined;
+        // `ban_until`: null when not banned, 0 for a ban without an end, else when it lifts. A lapsed
+        // ban still lists (with banned false) so the page can say who was banned and why.
+        var ub: [24]u8 = undefined;
+        const until = if (f.ban_until) |u| (std.mem.print(&ub, "{d}", .{u}) catch "null") else "null";
+        const seg = std.mem.print(buf[w..], "{s}{{\"name\":\"{s}\",\"admin\":{},\"chat_op\":{},\"banned\":{},\"ban_until\":{s},\"ban_reason\":\"{s}\"}}", .{
+            if (i == 0) "" else ",",
+            name,
+            f.admin,
+            f.chat_op,
+            store.banActive(f.ban_until, now),
+            until,
+            jsonEscape(&eb, rb[0..rl]),
+        }) catch break;
         w += seg.len;
     }
     const tail = "]}";
@@ -714,6 +765,323 @@ fn closeGame(fd: net.Socket, path: []const u8, req: []const u8) void {
     if (name.len == 0) return respond(fd, bad_request, "{\"error\":\"missing name\"}");
     _ = state.global.closeGameByName(name);
     respond(fd, ok, "{\"closed\":true}");
+}
+
+// moderation
+
+/// Longest ban reason kept. It is shown to the player in the logon refusal, after "Account closed: ".
+const max_reason = 96;
+
+/// GET /admin/online: everyone logged on, on every instance, one row per account. A player holds
+/// more than one connection (the realm's and MCP's, and the chat link a game keeps), and an operator
+/// asking who is online means people, not sockets, so connections fold into their account and the
+/// row says how many there were. Character, channel and game come from the shared chat record,
+/// which is current the moment a player moves; a player still on the character screen has none and
+/// lists with the account alone.
+fn onlineList(fd: net.Socket) void {
+    const max_rows = 512;
+    const Row = struct {
+        account: [state.max_name + 1]u8 = undefined,
+        account_len: usize = 0,
+        instance: u32 = 0,
+        since: i64 = 0,
+        conns: u32 = 0,
+        version: [state.max_version]u8 = undefined,
+        version_len: usize = 0,
+    };
+    const Collect = struct {
+        rows: [max_rows]Row = undefined,
+        n: usize = 0,
+        fn each(self: *@This(), c: online.Conn) void {
+            for (self.rows[0..self.n]) |*r| {
+                if (std.ascii.eqlIgnoreCase(r.account[0..r.account_len], c.account)) {
+                    r.conns += 1;
+                    if (c.since < r.since) r.since = c.since;
+                    if (r.version_len == 0 and c.version.len > 0) {
+                        r.version_len = @min(c.version.len, r.version.len);
+                        @memcpy(r.version[0..r.version_len], c.version[0..r.version_len]);
+                    }
+                    return;
+                }
+            }
+            if (self.n >= max_rows) return;
+            var r = &self.rows[self.n];
+            r.* = .{ .instance = c.instance, .since = c.since, .conns = 1 };
+            r.account_len = @min(c.account.len, r.account.len);
+            @memcpy(r.account[0..r.account_len], c.account[0..r.account_len]);
+            r.version_len = @min(c.version.len, r.version.len);
+            @memcpy(r.version[0..r.version_len], c.version[0..r.version_len]);
+            self.n += 1;
+        }
+    };
+    const S = struct {
+        var col: Collect = .{};
+        var lock: @import("realm_infra").lock.Lock = .{};
+        var buf: [98304]u8 = undefined;
+    };
+    // Static, under a lock: the collection and the reply are bigger than a listener thread's stack
+    // should carry, and admin requests are rare enough that serialising them costs nothing.
+    S.lock.lock();
+    defer S.lock.unlock();
+    S.col.n = 0;
+    online.forEach(&S.col, Collect.each);
+
+    const buf = &S.buf;
+    var w: usize = 0;
+    const head = "{\"online\":[";
+    @memcpy(buf[0..head.len], head);
+    w = head.len;
+    for (S.col.rows[0..S.col.n], 0..) |*r, i| {
+        const acct = r.account[0..r.account_len];
+        const pres = chat.sharedPresence(acct);
+        var db: [64]u8 = undefined;
+        var cb: [96]u8 = undefined;
+        var gb: [96]u8 = undefined;
+        const display = if (pres) |*pp| pp.displaySlice() else "";
+        const star = std.mem.indexOfScalar(u8, display, '*');
+        const character = if (star) |st| display[0..st] else "";
+        const seg = std.mem.print(buf[w..], "{s}{{\"account\":\"{s}\",\"character\":\"{s}\",\"channel\":\"{s}\",\"game\":\"{s}\",\"instance\":\"0x{x}\",\"connections\":{d},\"since\":{d},\"version\":\"{s}\"}}", .{
+            if (i == 0) "" else ",",
+            acct,
+            jsonEscape(&db, character),
+            jsonEscape(&cb, if (pres) |*pp| pp.channelSlice() else ""),
+            jsonEscape(&gb, if (pres) |*pp| pp.gameSlice() else ""),
+            r.instance,
+            r.conns,
+            r.since,
+            r.version[0..r.version_len],
+        }) catch break;
+        w += seg.len;
+    }
+    const tail = std.mem.print(buf[w..], "],\"instance\":\"0x{x}\"}}", .{chat.instance}) catch "]}";
+    w += tail.len;
+    respond(fd, ok, buf[0..w]);
+}
+
+/// Close every realm connection `account` holds: here directly, elsewhere through the owning
+/// instance's inbox. Returns local connections closed; `remote` gets the instances asked.
+///
+/// The realm's connections, not the game: a player in a game is on a game server, which the realm
+/// has no command to drop a player from. Without their realm connection they cannot create, join or
+/// chat, and a ban keeps them from coming back; the game they are in runs until they leave it.
+fn kickEverywhere(account: []const u8, remote: *usize) usize {
+    const local = online.kickLocal(account);
+    var ids: [32]u32 = undefined;
+    const n = online.otherInstances(account, &ids);
+    remote.* = 0;
+    for (ids[0..n]) |id| {
+        if (chat.kickRemote(id, account)) remote.* += 1;
+    }
+    return local;
+}
+
+// POST /admin/kick {"account"}
+fn kick(fd: net.Socket, req: []const u8, caller: []const u8) void {
+    const body = bodyOf(req);
+    const account = jsonStr(body, "account") orelse return respond(fd, bad_request, "{\"error\":\"missing account\"}");
+    if (account.len == 0) return respond(fd, bad_request, "{\"error\":\"missing account\"}");
+    var remote: usize = 0;
+    const local = kickEverywhere(account, &remote);
+    log.line("admin", "kick by {s}: {s} (local connections {d}, other instances asked {d})", .{ caller, account, local, remote });
+    var b: [96]u8 = undefined;
+    respond(fd, ok, std.mem.print(&b, "{{\"local\":{d},\"remote_instances\":{d}}}", .{ local, remote }) catch "{}");
+}
+
+// POST /admin/ban {"account"[,"reason","minutes"]} - refuse the account's logons until `minutes`
+// from now (absent or 0: until unbanned), and kick it so the ban does not wait for its next logon.
+// The reason is shown to the player in the refusal. You cannot ban yourself, for the same reason
+// you cannot demote or delete yourself.
+fn ban(fd: net.Socket, req: []const u8, caller: []const u8) void {
+    const body = bodyOf(req);
+    const account = jsonStr(body, "account") orelse return respond(fd, bad_request, "{\"error\":\"missing account\"}");
+    if (account.len == 0) return respond(fd, bad_request, "{\"error\":\"missing account\"}");
+    if (std.ascii.eqlIgnoreCase(account, caller)) return respond(fd, conflict, "{\"error\":\"refusing to ban yourself\"}");
+    var rb: [max_reason]u8 = undefined;
+    const reason = jsonText(body, "reason", &rb) catch return respond(fd, bad_request, "{\"error\":\"reason is too long or unprintable\"}");
+    const minutes = jsonOptInt(body, "minutes") orelse 0;
+    if (minutes < 0) return respond(fd, bad_request, "{\"error\":\"minutes must not be negative\"}");
+    const until: i64 = if (minutes == 0) 0 else time(null) + minutes * 60;
+    if (!store.accountExists(account)) return respond(fd, not_found, "{\"error\":\"no such account\"}");
+    if (!store.setBan(account, until, reason orelse "")) return respond(fd, server_error, "{\"error\":\"store failed\"}");
+    var remote: usize = 0;
+    const local = kickEverywhere(account, &remote);
+    log.line("admin", "ban by {s}: {s} until={d} reason='{s}' (kicked local {d}, other instances asked {d})", .{ caller, account, until, reason orelse "", local, remote });
+    var b: [128]u8 = undefined;
+    respond(fd, ok, std.mem.print(&b, "{{\"banned\":true,\"until\":{d},\"local\":{d},\"remote_instances\":{d}}}", .{ until, local, remote }) catch "{}");
+}
+
+// POST /admin/unban {"account"}
+fn unban(fd: net.Socket, req: []const u8, caller: []const u8) void {
+    const body = bodyOf(req);
+    const account = jsonStr(body, "account") orelse return respond(fd, bad_request, "{\"error\":\"missing account\"}");
+    if (!store.accountExists(account)) return respond(fd, not_found, "{\"error\":\"no such account\"}");
+    if (!store.setBan(account, null, "")) return respond(fd, server_error, "{\"error\":\"store failed\"}");
+    log.line("admin", "unban by {s}: {s}", .{ caller, account });
+    respond(fd, ok, "{\"banned\":false}");
+}
+
+// POST /admin/accounts/chat-op {"name","chat_op":bool} - the operator badge in chat, beside the
+// accounts REALMD_CHAT_OPS lists. Takes effect from the player's next channel join.
+fn setChatOpEndpoint(fd: net.Socket, req: []const u8, caller: []const u8) void {
+    const body = bodyOf(req);
+    const name = jsonStr(body, "name") orelse return respond(fd, bad_request, "{\"error\":\"missing name\"}");
+    const want = jsonOptBool(body, "chat_op") orelse return respond(fd, bad_request, "{\"error\":\"missing chat_op (true or false)\"}");
+    if (!store.accountExists(name)) return respond(fd, not_found, "{\"error\":\"no such account\"}");
+    if (!store.setChatOp(name, want)) return respond(fd, server_error, "{\"error\":\"store failed\"}");
+    log.line("admin", "chat-op by {s}: {s} -> {}", .{ caller, name, want });
+    var b: [96]u8 = undefined;
+    respond(fd, ok, std.mem.print(&b, "{{\"name\":\"{s}\",\"chat_op\":{}}}", .{ name, want }) catch "{}");
+}
+
+fn motdGet(fd: net.Socket) void {
+    var nb: [motd.max_len]u8 = undefined;
+    var cb: [motd.max_len]u8 = undefined;
+    var ne: [motd.max_len * 6]u8 = undefined;
+    var ce: [motd.max_len * 6]u8 = undefined;
+    var b: [motd.max_len * 12 + 64]u8 = undefined;
+    respond(fd, ok, std.mem.print(&b, "{{\"motd\":\"{s}\",\"channel_motd\":\"{s}\"}}", .{
+        jsonEscape(&ne, motd.news(&nb)),
+        jsonEscape(&ce, motd.channel(&cb)),
+    }) catch "{}");
+}
+
+// POST /admin/motd {["motd"][,"channel_motd"]} - either or both; a key left out is left alone, and
+// an empty string clears the channel MOTD (or sets an empty news MOTD).
+fn motdSet(fd: net.Socket, req: []const u8, caller: []const u8) void {
+    const body = bodyOf(req);
+    var nb: [motd.max_len]u8 = undefined;
+    var cb: [motd.max_len]u8 = undefined;
+    const news = jsonText(body, "motd", &nb) catch return respond(fd, bad_request, "{\"error\":\"motd is too long or unprintable\"}");
+    const chan = jsonText(body, "channel_motd", &cb) catch return respond(fd, bad_request, "{\"error\":\"channel_motd is too long or unprintable\"}");
+    if (news == null and chan == null) return respond(fd, bad_request, "{\"error\":\"give motd, channel_motd or both\"}");
+    if (news) |t| motd.setNews(t) catch return respond(fd, bad_request, "{\"error\":\"motd rejected\"}");
+    if (chan) |t| motd.setChannel(t) catch return respond(fd, bad_request, "{\"error\":\"channel_motd rejected\"}");
+    log.line("admin", "motd by {s}: news={s} channel={s}", .{ caller, news orelse "(unchanged)", chan orelse "(unchanged)" });
+    motdGet(fd);
+}
+
+// POST /admin/announce {"text"}
+fn announce(fd: net.Socket, req: []const u8, caller: []const u8) void {
+    const body = bodyOf(req);
+    var tb: [motd.max_len]u8 = undefined;
+    const text = (jsonText(body, "text", &tb) catch return respond(fd, bad_request, "{\"error\":\"text is too long or unprintable\"}")) orelse
+        return respond(fd, bad_request, "{\"error\":\"missing text\"}");
+    if (text.len == 0) return respond(fd, bad_request, "{\"error\":\"missing text\"}");
+    var remote: usize = 0;
+    const local = bncs.announce(text, &remote);
+    log.line("admin", "announce by {s}: '{s}' (local members {d}, other instances asked {d})", .{ caller, text, local, remote });
+    var b: [96]u8 = undefined;
+    respond(fd, ok, std.mem.print(&b, "{{\"local\":{d},\"remote_instances\":{d}}}", .{ local, remote }) catch "{}");
+}
+
+/// A free-text JSON string value (a MOTD, a reason, an announcement), with its escapes decoded into
+/// `out`. Null when the key is absent. `jsonStr` reads names and stops at the first quote, which is
+/// fine for an account and wrong for a sentence someone typed: an apostrophe-free sentence with a
+/// quoted word in it would be cut short. \uXXXX outside ASCII becomes '?', since what it ends up in
+/// is a C string the client draws in its own code page. Control characters are refused rather than
+/// passed on, as they are for a MOTD.
+fn jsonText(body: []const u8, key: []const u8, out: []u8) error{Invalid}!?[]const u8 {
+    var kbuf: [64]u8 = undefined;
+    if (key.len + 2 > kbuf.len) return null;
+    kbuf[0] = '"';
+    @memcpy(kbuf[1 .. 1 + key.len], key);
+    kbuf[1 + key.len] = '"';
+    const needle = kbuf[0 .. key.len + 2];
+    const ki = std.mem.indexOf(u8, body, needle) orelse return null;
+    const colon = std.mem.indexOfScalarPos(u8, body, ki + needle.len, ':') orelse return null;
+    var i = colon + 1;
+    while (i < body.len and (body[i] == ' ' or body[i] == '\t')) i += 1;
+    if (i >= body.len or body[i] != '"') return null;
+    i += 1;
+    var w: usize = 0;
+    while (i < body.len) : (i += 1) {
+        var ch = body[i];
+        if (ch == '"') return out[0..w];
+        if (ch == '\\') {
+            i += 1;
+            if (i >= body.len) return error.Invalid;
+            ch = switch (body[i]) {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'u' => blk: {
+                    if (i + 4 >= body.len) return error.Invalid;
+                    const cp = std.fmt.parseInt(u16, body[i + 1 .. i + 5], 16) catch return error.Invalid;
+                    i += 4;
+                    break :blk if (cp >= 0x20 and cp < 0x7f) @as(u8, @intCast(cp)) else '?';
+                },
+                else => return error.Invalid, // \n, \t and the rest are control characters
+            };
+        } else if (ch < 0x20 or ch == 0x7f) return error.Invalid;
+        if (w >= out.len) return error.Invalid;
+        out[w] = ch;
+        w += 1;
+    }
+    return error.Invalid; // unterminated
+}
+
+/// `s` made safe to put between JSON quotes, in `out`. Truncated (never split mid-escape) if `out`
+/// is too small.
+fn jsonEscape(out: []u8, s: []const u8) []const u8 {
+    var w: usize = 0;
+    for (s) |ch| {
+        var tmp: [6]u8 = undefined;
+        const piece: []const u8 = switch (ch) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            0...0x1f, 0x7f...0xff => std.mem.print(&tmp, "\\u{x:0>4}", .{ch}) catch break,
+            else => blk: {
+                tmp[0] = ch;
+                break :blk tmp[0..1];
+            },
+        };
+        if (w + piece.len > out.len) break;
+        @memcpy(out[w..][0..piece.len], piece);
+        w += piece.len;
+    }
+    return out[0..w];
+}
+
+/// `"key": <integer>` if present and an integer, else null.
+fn jsonOptInt(body: []const u8, key: []const u8) ?i64 {
+    var kbuf: [64]u8 = undefined;
+    if (key.len + 2 > kbuf.len) return null;
+    kbuf[0] = '"';
+    @memcpy(kbuf[1 .. 1 + key.len], key);
+    kbuf[1 + key.len] = '"';
+    const needle = kbuf[0 .. key.len + 2];
+    const ki = std.mem.indexOf(u8, body, needle) orelse return null;
+    const colon = std.mem.indexOfScalarPos(u8, body, ki + needle.len, ':') orelse return null;
+    var i = colon + 1;
+    while (i < body.len and (body[i] == ' ' or body[i] == '\t')) i += 1;
+    var e = i;
+    if (e < body.len and body[e] == '-') e += 1;
+    while (e < body.len and body[e] >= '0' and body[e] <= '9') e += 1;
+    return std.fmt.parseInt(i64, body[i..e], 10) catch null;
+}
+
+test "jsonText decodes escapes and refuses control characters" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("say \"hi\" \\ ok", (try jsonText("{\"text\":\"say \\\"hi\\\" \\\\ ok\"}", "text", &b)).?);
+    try std.testing.expectEqualStrings("A?", (try jsonText("{\"text\":\"\\u0041\\u00e9\"}", "text", &b)).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try jsonText("{\"other\":\"x\"}", "text", &b));
+    try std.testing.expectError(error.Invalid, jsonText("{\"text\":\"a\\nb\"}", "text", &b));
+    try std.testing.expectError(error.Invalid, jsonText("{\"text\":\"open", "text", &b));
+    var small: [2]u8 = undefined;
+    try std.testing.expectError(error.Invalid, jsonText("{\"text\":\"abc\"}", "text", &small));
+}
+
+test "jsonEscape keeps a string inside its quotes" {
+    var b: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a\\\"b\\\\c\\u000a", jsonEscape(&b, "a\"b\\c\n"));
+    try std.testing.expectEqualStrings("plain", jsonEscape(&b, "plain"));
+}
+
+test "jsonOptInt reads integers and nothing else" {
+    try std.testing.expectEqual(@as(?i64, 60), jsonOptInt("{\"minutes\": 60}", "minutes"));
+    try std.testing.expectEqual(@as(?i64, -5), jsonOptInt("{\"minutes\":-5}", "minutes"));
+    try std.testing.expectEqual(@as(?i64, null), jsonOptInt("{\"minutes\":\"x\"}", "minutes"));
+    try std.testing.expectEqual(@as(?i64, null), jsonOptInt("{}", "minutes"));
 }
 
 test "jsonOptBool tells absent from false" {

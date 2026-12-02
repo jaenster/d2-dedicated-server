@@ -30,6 +30,8 @@ const hook = @import("hook.zig");
 const metrics = @import("metrics.zig");
 const auth = @import("auth.zig");
 const version = @import("version.zig");
+const online = @import("online.zig");
+const motd = @import("motd.zig");
 
 extern "c" fn time(t: ?*c_long) c_long; // POSIX seconds, for the banner-ad FILETIME
 const guild = @import("realm_proto").guild;
@@ -82,6 +84,7 @@ const EID_JOIN = 0x02;
 const EID_LEAVE = 0x03;
 const EID_WHISPER = 0x04;
 const EID_TALK = 0x05;
+const EID_BROADCAST = 0x06;
 const EID_CHANNEL = 0x07;
 const EID_WHISPERSENT = 0x0a;
 const EID_INFO = 0x12;
@@ -319,6 +322,9 @@ pub fn handle(fd: net.Socket, tag: []const u8) void {
     _ = obs.startTrace(); // one trace per client connection — every line on this thread carries it
     var c = Conn{ .fd = fd, .server_token = nextToken() };
     defer flushOut(&c); // no exit path may strand queued packets
+    // Off the logged-on list on every exit, the early returns included: a row left behind is a
+    // player an operator sees online and cannot kick.
+    defer online.remove(fd);
     log.line(tag, "client connected", .{});
     // Counted once the selector says BNCS; an MCP or BNFTP connection is handed off before that.
     // A defer, because not every exit from the read loop goes through disconnect().
@@ -574,6 +580,10 @@ fn onAuthCheck(c: *Conn, tag: []const u8, body: []const u8) void {
 const LOGON_OK: u32 = 0;
 const LOGON_NO_ACCOUNT: u32 = 1; // SID_LOGONRESPONSE2: account does not exist
 const LOGON_BAD_PASSWORD: u32 = 2;
+/// "Account closed", followed by a reason string the 1.14d client shows as it is
+/// (NET_SID_CLIENT_Incoming_LogonResponse2 @0x520dc0 hands body+4 to BnMessQueue state 0x1b).
+/// SID_LOGONRESPONSE2's own code 3 is also "closed", but carries no reason.
+const LOGON_CLOSED: u32 = 6;
 
 fn onLogon(c: *Conn, tag: []const u8, body: []const u8, legacy: bool) void {
     var r = proto.Reader.init(body);
@@ -587,25 +597,44 @@ fn onLogon(c: *Conn, tag: []const u8, body: []const u8, legacy: bool) void {
     // The proof is checked against the token THIS connection was given, never the one the client
     // says it was given: trusting the echo would let a proof captured elsewhere be replayed.
     var by_extension = false;
-    const result = if (echoed != c.server_token) LOGON_BAD_PASSWORD else logonResult(c, c.server_token, got, &by_extension);
+    var result = if (echoed != c.server_token) LOGON_BAD_PASSWORD else logonResult(c, c.server_token, got, &by_extension);
+    // A ban is checked after the password, not before: refusing an unproven logon as "closed"
+    // would tell anyone who types a name that the account exists and is banned.
+    var reason_buf: [128]u8 = undefined;
+    var ban_text: []const u8 = "";
+    if (result == LOGON_OK) {
+        var rb: [96]u8 = undefined;
+        if (store.activeBan(acct, time(null), &rb)) |reason| {
+            result = LOGON_CLOSED;
+            ban_text = if (reason.len > 0)
+                std.mem.print(&reason_buf, "Account closed: {s}", .{reason}) catch "Account closed."
+            else
+                "Account closed.";
+        }
+    }
     const was = c.authed;
     c.authed = result == LOGON_OK;
     metrics.sessionChanged(.bncs, was, c.authed);
     metrics.logon(switch (result) {
         LOGON_OK => if (by_extension) .extension_ok else .password_ok,
         LOGON_NO_ACCOUNT => if (by_extension) .extension_no_account else .password_no_account,
+        LOGON_CLOSED => if (by_extension) .extension_banned else .password_banned,
         else => if (by_extension) .extension_bad_password else .password_bad_password,
     });
     if (!c.authed) c.drop = true;
-    if (result == LOGON_OK) friends.setOnline(acct); // presence for friends online-status
+    if (result == LOGON_OK) {
+        friends.setOnline(acct); // presence for friends online-status
+        online.add(c.fd, .bncs, acct, c.clientVersion());
+    }
     hook.accountLogin(acct, result == LOGON_OK);
     log.line(tag, "logon account={s} -> result={d}", .{ acct, result });
 
-    var buf: [16]u8 = undefined;
+    var buf: [160]u8 = undefined;
     // SID_LOGONRESPONSE (legacy) has the same request body but its own result codes:
     // 1 = logged on, 0 = refused, with no way to say which.
     var w = startPacket(&buf, if (legacy) SID_LOGONRESPONSE else SID_LOGONRESPONSE2);
     w.putU32(if (legacy) @as(u32, if (result == LOGON_OK) 1 else 0) else result);
+    if (!legacy and result == LOGON_CLOSED) w.putStr(ban_text);
     finish(c, &w);
 }
 
@@ -814,7 +843,7 @@ fn onNotifyJoin(c: *Conn, tag: []const u8, body: []const u8) void {
     // A connection that never joined a channel (the chat link a game opens after its realm connection
     // closed) is registered here, in no channel, so whispers and /f find it by name.
     if (!chat.registered(c.fd)) {
-        const flags = chatUserFlags(admin_accounts, c.accountName());
+        const flags = userFlags(c.accountName());
         c.user_flags = flags;
         _ = chat.joinShared(c.fd, c.accountName(), c.chatName(), "", flags, c.statSlice());
     }
@@ -937,6 +966,15 @@ fn chatUserFlags(ops: []const u8, account: []const u8) u32 {
     return if (accountListed(ops, account)) FLAG_ADMIN | FLAG_OPERATOR else 0;
 }
 
+/// The flags this account wears in chat: a configured op (REALMD_CHAT_OPS) or one flagged from the
+/// admin page, which is the same badge given at runtime instead of by redeploying. Read on each
+/// channel join, so a change shows from the player's next join.
+fn userFlags(account: []const u8) u32 {
+    const flags = chatUserFlags(admin_accounts, account);
+    if (flags != 0) return flags;
+    return if (store.accountIsChatOp(account)) FLAG_ADMIN | FLAG_OPERATOR else 0;
+}
+
 fn onJoinChannel(c: *Conn, tag: []const u8, body: []const u8) void {
     var r = proto.Reader.init(body);
     _ = r.getU32(); // flags
@@ -944,7 +982,7 @@ fn onJoinChannel(c: *Conn, tag: []const u8, body: []const u8) void {
     if (channel.len == 0) channel = default_channel;
     const acct = c.accountName();
 
-    const flags = chatUserFlags(admin_accounts, acct);
+    const flags = userFlags(acct);
     c.user_flags = flags;
     log.line(tag, "join channel '{s}' as {s} (flags=0x{x})", .{ channel, acct, flags });
 
@@ -969,6 +1007,13 @@ fn onJoinChannel(c: *Conn, tag: []const u8, body: []const u8) void {
     chat.forEachInChannel(channel, c.fd, &ctx, showUserCb);
     chat.forEachRemoteInChannel(channel, &ctx, showRemoteUserCb);
     broadcastEvent(c, EID_JOIN, flags, c.chatName(), c.statSlice());
+    // The channel MOTD, once per connection, under the user list where Battle.net put its own.
+    // Not on every channel switch: it is a realm-wide line, and repeating it is noise.
+    if (first_join) {
+        var mb: [motd.max_len]u8 = undefined;
+        const text = motd.channel(&mb);
+        if (text.len > 0) sendEvent(c, EID_INFO, 0, "", text);
+    }
 }
 
 fn guildErr(e: guilds.Error) []const u8 {
@@ -1933,8 +1978,26 @@ fn onPing(c: *Conn, body: []const u8) void {
     finish(c, &w);
 }
 
-// Message-of-the-day shown on the Battle.net chat screen (SID_NEWS_INFO).
-pub var motd: []const u8 = "Welcome to the realm.";
+/// A realm-wide announcement: one EID_BROADCAST to everyone with a chat presence, on this
+/// instance directly and on every other instance holding anyone through its inbox. Returns how
+/// many local members it reached and, in `remote`, how many other instances were asked.
+///
+/// EID_BROADCAST is what Battle.net used for its own server-wide lines, named for the realm. It
+/// reaches players in the lobby and players in a game (their chat link stays registered while
+/// they play); a player still on the character screen has no chat window to show it in, so it does
+/// not wait for them.
+pub fn announce(text: []const u8, remote: *usize) usize {
+    var buf: [512]u8 = undefined;
+    const bytes = buildChatEvent(&buf, EID_BROADCAST, 0, realm_name, text);
+    const local = chat.sendToAll(bytes);
+    var ids: [32]u32 = undefined;
+    const n = online.otherInstances("", &ids);
+    remote.* = 0;
+    for (ids[0..n]) |id| {
+        if (chat.announceRemote(id, bytes)) remote.* += 1;
+    }
+    return local;
+}
 
 // SID_STARTADVEX3 (0x1c): the client advertises a game it is hosting. Realm games are
 // created over MCP, so there's nothing to advertise here — just ack success (status 0)
@@ -1952,7 +2015,9 @@ fn onStartAdvex(c: *Conn, tag: []const u8, body: []const u8) void {
 // single entry whose timestamp is 0, which the client treats as the MOTD.
 fn onNewsInfo(c: *Conn, tag: []const u8, body: []const u8) void {
     _ = body; // request: u32 newest-news timestamp the client already has
-    log.line(tag, "news info -> motd '{s}'", .{motd});
+    var mb: [motd.max_len]u8 = undefined;
+    const text = motd.news(&mb);
+    log.line(tag, "news info -> motd '{s}'", .{text});
     var buf: [256]u8 = undefined;
     var w = startPacket(&buf, SID_NEWS_INFO);
     w.putU8(1); // number of entries
@@ -1960,7 +2025,7 @@ fn onNewsInfo(c: *Conn, tag: []const u8, body: []const u8) void {
     w.putU32(0); // oldest news timestamp
     w.putU32(0); // newest news timestamp
     w.putU32(0); // entry timestamp; 0 = this entry is the MOTD
-    w.putStr(motd); // MOTD text (NUL-terminated)
+    w.putStr(text); // MOTD text (NUL-terminated)
     finish(c, &w);
 }
 

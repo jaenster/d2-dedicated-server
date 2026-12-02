@@ -1,7 +1,8 @@
 //! Postgres persistence backend — the durable store of record. Uses the vendored pure-Zig
 //! `pg.zig` client (no libpq, so the static-musl scratch image is preserved).
 //!
-//! Schema: chars(account, name, d2s, version, metadata), accounts(name, pwhash, is_admin),
+//! Schema: chars(account, name, d2s, version, metadata), accounts(name, pwhash, is_admin,
+//! chat_op, ban_until, ban_reason), realm_settings(key, value),
 //! userdata(account, key,
 //! value), guilds(name, data), ext_kv(ext, key, value). Nothing short-lived is here — sessions, games, routes and the
 //! fleet are in flight and belong to Redis; a Postgres copy would be a second answer to a
@@ -111,6 +112,90 @@ pub fn accountIsAdmin(name: []const u8) bool {
     var row = (p.row("select is_admin from accounts where name = $1", .{a}) catch return false) orelse return false;
     defer row.deinit() catch {};
     return row.get(bool, 0) catch false;
+}
+
+/// The moderation side of an account, in one read: the admin listing shows all of it for every
+/// account, and three queries per row would make that page cost three times what it has to.
+pub const AccountFlags = struct {
+    admin: bool = false,
+    chat_op: bool = false,
+    /// Null when the account is not banned. 0 is a ban without an end; anything else is the unix
+    /// second it lifts, which the caller compares against its own clock (a lapsed ban is left in
+    /// place rather than swept, so the listing can still say who was banned and why).
+    ban_until: ?i64 = null,
+};
+
+pub fn accountFlags(name: []const u8, reason_out: []u8, reason_len: *usize) ?AccountFlags {
+    reason_len.* = 0;
+    var nb: [64]u8 = undefined;
+    const a = sanitize(name, &nb) orelse return null;
+    const p = ensurePool() orelse return null;
+    var row = (p.row("select is_admin, chat_op, ban_until, ban_reason from accounts where name = $1", .{a}) catch return null) orelse return null;
+    defer row.deinit() catch {};
+    const reason = row.get([]const u8, 3) catch "";
+    const n = @min(reason.len, reason_out.len);
+    @memcpy(reason_out[0..n], reason[0..n]);
+    reason_len.* = n;
+    return .{
+        .admin = row.get(bool, 0) catch false,
+        .chat_op = row.get(bool, 1) catch false,
+        .ban_until = row.get(?i64, 2) catch null,
+    };
+}
+
+/// Ban (`until` non-null: 0 for no end, else the unix second it lifts) or unban (`until` null).
+/// False if there is no such account.
+pub fn setBan(name: []const u8, until: ?i64, reason: []const u8) bool {
+    var nb: [64]u8 = undefined;
+    const a = sanitize(name, &nb) orelse return false;
+    const p = ensurePool() orelse return false;
+    const res = p.exec("update accounts set ban_until = $2, ban_reason = $3 where name = $1", .{ a, until, reason }) catch return false;
+    return res == 1;
+}
+
+/// Set/clear the account's chat-operator flag. False if there is no such account.
+pub fn setChatOp(name: []const u8, op: bool) bool {
+    var nb: [64]u8 = undefined;
+    const a = sanitize(name, &nb) orelse return false;
+    const p = ensurePool() orelse return false;
+    const res = p.exec("update accounts set chat_op = $2 where name = $1", .{ a, op }) catch return false;
+    return res == 1;
+}
+
+pub fn accountIsChatOp(name: []const u8) bool {
+    var nb: [64]u8 = undefined;
+    const a = sanitize(name, &nb) orelse return false;
+    const p = ensurePool() orelse return false;
+    var row = (p.row("select chat_op from accounts where name = $1", .{a}) catch return false) orelse return false;
+    defer row.deinit() catch {};
+    return row.get(bool, 0) catch false;
+}
+
+// realm settings (durable)
+//
+// The handful of things an operator changes while the realm is running and expects every instance
+// to agree on — the message of the day is the first. Keyed text, because each one is a sentence
+// someone typed and none of them is worth a column.
+
+/// Null when the setting was never written, which the caller reads as "use the default" — distinct
+/// from a setting deliberately written empty.
+pub fn getSetting(key: []const u8, out: []u8) ?usize {
+    const p = ensurePool() orelse return null;
+    var row = (p.row("select value from realm_settings where key = $1", .{key}) catch return null) orelse return null;
+    defer row.deinit() catch {};
+    const v = row.get([]const u8, 0) catch return null;
+    const n = @min(v.len, out.len);
+    @memcpy(out[0..n], v[0..n]);
+    return n;
+}
+
+pub fn setSetting(key: []const u8, value: []const u8) bool {
+    const p = ensurePool() orelse return false;
+    _ = p.exec(
+        \\insert into realm_settings(key, value) values ($1, $2)
+        \\on conflict (key) do update set value = excluded.value
+    , .{ key, value }) catch return false;
+    return true;
 }
 
 /// BNCS profile values, addressed by key path ("profile\\sex"). Absent = empty, which is what
@@ -344,6 +429,17 @@ fn createSchema(p: *pg.Pool) !void {
         \\  name text primary key,
         \\  pwhash bytea,
         \\  is_admin boolean not null default false
+        \\)
+    , .{});
+    // Moderation. A ban is a column on the account rather than a list of its own because the one
+    // question ever asked of it — may this account log on — is asked with the account in hand.
+    _ = try p.exec("alter table accounts add column if not exists ban_until bigint", .{});
+    _ = try p.exec("alter table accounts add column if not exists ban_reason text not null default ''", .{});
+    _ = try p.exec("alter table accounts add column if not exists chat_op boolean not null default false", .{});
+    _ = try p.exec(
+        \\create table if not exists realm_settings(
+        \\  key text primary key,
+        \\  value text not null
         \\)
     , .{});
     _ = try p.exec(

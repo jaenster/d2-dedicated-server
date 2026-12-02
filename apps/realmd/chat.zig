@@ -526,6 +526,7 @@ pub fn fdOf(name: []const u8) ?net.Socket {
 // socket: the common case — one channel, one instance — costs exactly what it did before.
 
 const store = @import("store.zig");
+const online = @import("online.zig");
 
 /// This instance's id, from the same hash that keeps session and request ids apart.
 /// Set by main() before any connection is served.
@@ -535,6 +536,8 @@ pub var instance: u32 = 0;
 /// reason to re-derive on the receiving side what the sending side already built.
 const EV_CHANNEL: u8 = 0; // deliver to every local member of `name`, except from `sender`
 const EV_DIRECT: u8 = 1; // deliver to the local member called `name`
+const EV_KICK: u8 = 2; // close every connection this instance holds for the account `name`
+const EV_ALL: u8 = 3; // deliver to every local member, in a channel or in a game
 
 fn putLp(buf: []u8, pos: *usize, s: []const u8) bool {
     const n = @min(s.len, 255);
@@ -568,6 +571,9 @@ fn encodeMember(buf: []u8, m: *const Member) ?[]const u8 {
     if (!putLp(buf, &pos, m.gameSlice())) return null;
     if (!putLp(buf, &pos, m.awaySlice())) return null;
     if (!putLp(buf, &pos, m.dndSlice())) return null;
+    // Last, so a record from an instance that predates it still decodes (as no channel), and an
+    // older instance reading this one simply stops before it.
+    if (!putLp(buf, &pos, m.channelSlice())) return null;
     return buf[0..pos];
 }
 
@@ -579,6 +585,8 @@ pub const RemoteMember = struct {
     game: []const u8,
     away: []const u8,
     dnd: []const u8,
+    /// The channel they sit in; empty in a game, or in no channel at all.
+    channel: []const u8 = "",
 };
 
 fn decodeMember(rec: []const u8) ?RemoteMember {
@@ -592,6 +600,7 @@ fn decodeMember(rec: []const u8) ?RemoteMember {
         .game = getLp(rec, &pos) orelse return null,
         .away = getLp(rec, &pos) orelse return null,
         .dnd = getLp(rec, &pos) orelse return null,
+        .channel = getLp(rec, &pos) orelse "",
     };
 }
 
@@ -618,7 +627,7 @@ fn putAlias(rec: []const u8) void {
 /// changes — the channel, the statstring, /away, /dnd, going off to a game.
 fn publish(m: *const Member) void {
     if (m.channel_len == 0) return;
-    var buf: [max_stat + max_status * 2 + max_name + max_channel + 16]u8 = undefined;
+    var buf: [max_stat + max_status * 2 + max_name + max_channel * 2 + 16]u8 = undefined;
     const rec = encodeMember(&buf, m) orelse return;
     _ = store.chatPutMember(m.channelSlice(), m.nameSlice(), rec);
     putAlias(rec);
@@ -628,7 +637,7 @@ fn publish(m: *const Member) void {
 /// game, or /leave) only the by-name index is written: they are still online and still
 /// whisperable, just not in the room.
 fn republish(fd: net.Socket, left_channel: []const u8) void {
-    var buf: [max_stat + max_status * 2 + max_name + max_channel + 16]u8 = undefined;
+    var buf: [max_stat + max_status * 2 + max_name + max_channel * 2 + 16]u8 = undefined;
     var rec: []const u8 = &.{};
     var name: [max_name]u8 = undefined;
     var name_len: usize = 0;
@@ -656,7 +665,7 @@ fn republish(fd: net.Socket, left_channel: []const u8) void {
 }
 
 fn publishByFd(fd: net.Socket) void {
-    var buf: [max_stat + max_status * 2 + max_name + max_channel + 16]u8 = undefined;
+    var buf: [max_stat + max_status * 2 + max_name + max_channel * 2 + 16]u8 = undefined;
     var rec: []const u8 = &.{};
     var chan: [max_channel]u8 = undefined;
     var chan_len: usize = 0;
@@ -826,6 +835,10 @@ fn applyInbox(ev: []const u8) void {
     const name = getLp(ev, &pos) orelse return;
     const sender = getLp(ev, &pos) orelse return;
     const payload = ev[pos..];
+    if (kind == EV_KICK) {
+        _ = online.kickLocal(name);
+        return;
+    }
     if (payload.len == 0) return;
     switch (kind) {
         EV_CHANNEL => {
@@ -839,6 +852,7 @@ fn applyInbox(ev: []const u8) void {
             m.setLastWhisper(sender);
             sendTo(m, payload);
         },
+        EV_ALL => _ = sendToAll(payload),
         else => {},
     }
 }
@@ -873,20 +887,106 @@ pub fn runInbox() void {
 
 fn refreshAll() void {
     var fds: [1024]net.Socket = undefined;
+    var in_channel: [1024]bool = undefined;
     var n: usize = 0;
     {
         reg.lock.lock();
         defer reg.lock.unlock();
         for (&reg.members) |*m| {
-            if (!m.in_use or m.channel_len == 0) continue;
+            if (!m.in_use) continue;
             if (n >= fds.len) break;
             fds[n] = m.fd;
+            in_channel[n] = m.channel_len > 0;
             n += 1;
         }
     }
     // Snapshot first, then publish outside the lock: refreshing a busy channel would otherwise
     // hold every broadcast on this instance for one store round trip per member.
-    for (fds[0..n]) |fd| publishByFd(fd);
+    //
+    // A member in no channel (off in a game) is refreshed too, by name only. Skipping them let
+    // their record lapse a TTL into the game, after which another instance answered a whisper to
+    // them with "not logged on".
+    for (fds[0..n], in_channel[0..n]) |fd, ch| {
+        if (ch) publishByFd(fd) else republish(fd, "");
+    }
+    online.refresh();
+}
+
+/// Hand an already-encoded packet to every local member, in a channel or in a game. Returns how
+/// many it went to. For realm-wide announcements, which have no channel to be scoped by.
+pub fn sendToAll(bytes: []const u8) usize {
+    reg.lock.lock();
+    defer reg.lock.unlock();
+    var n: usize = 0;
+    for (&reg.members) |*m| {
+        if (!m.in_use) continue;
+        sendTo(m, bytes);
+        n += 1;
+    }
+    return n;
+}
+
+fn pushEvent(inst: u32, kind: u8, name: []const u8, payload: []const u8) bool {
+    var buf: [1024]u8 = undefined;
+    var pos: usize = 0;
+    buf[pos] = kind;
+    pos += 1;
+    std.mem.writeInt(u32, buf[pos..][0..4], 0, .little);
+    pos += 4;
+    if (!putLp(&buf, &pos, name)) return false;
+    if (!putLp(&buf, &pos, "")) return false;
+    if (pos + payload.len > buf.len) return false;
+    @memcpy(buf[pos..][0..payload.len], payload);
+    pos += payload.len;
+    return store.chatPush(inst, buf[0..pos]);
+}
+
+/// Ask instance `inst` to close every connection it holds for `account`. Only the instance that
+/// owns a socket can close it, so a kick for a player held elsewhere travels as an inbox event.
+pub fn kickRemote(inst: u32, account: []const u8) bool {
+    return pushEvent(inst, EV_KICK, account, "");
+}
+
+/// Ask instance `inst` to deliver `bytes` to every member it holds.
+pub fn announceRemote(inst: u32, bytes: []const u8) bool {
+    return pushEvent(inst, EV_ALL, "", bytes);
+}
+
+/// What the realm knows of a user's chat presence, wherever they are held: the name the lobby
+/// draws, the channel they sit in and the game they went to. Copied into the caller's buffers.
+pub const SharedPresence = struct {
+    display: [max_name]u8 = @splat(0),
+    display_len: u8 = 0,
+    channel: [max_channel]u8 = @splat(0),
+    channel_len: u8 = 0,
+    game: [max_channel]u8 = @splat(0),
+    game_len: u8 = 0,
+
+    pub fn displaySlice(p: *const SharedPresence) []const u8 {
+        return p.display[0..p.display_len];
+    }
+    pub fn channelSlice(p: *const SharedPresence) []const u8 {
+        return p.channel[0..p.channel_len];
+    }
+    pub fn gameSlice(p: *const SharedPresence) []const u8 {
+        return p.game[0..p.game_len];
+    }
+};
+
+/// The shared record for `account`, read from the store so that it answers the same on every
+/// instance. Null when they have no chat presence (logged on but still on the character screen).
+pub fn sharedPresence(account: []const u8) ?SharedPresence {
+    var recbuf: [512]u8 = undefined;
+    const n = store.chatFindMember(account, &recbuf) orelse return null;
+    const rm = decodeMember(recbuf[0..n]) orelse return null;
+    var p = SharedPresence{};
+    p.display_len = @intCast(@min(rm.display.len, max_name));
+    @memcpy(p.display[0..p.display_len], rm.display[0..p.display_len]);
+    p.channel_len = @intCast(@min(rm.channel.len, max_channel));
+    @memcpy(p.channel[0..p.channel_len], rm.channel[0..p.channel_len]);
+    p.game_len = @intCast(@min(rm.game.len, max_channel));
+    @memcpy(p.game[0..p.game_len], rm.game[0..p.game_len]);
+    return p;
 }
 
 test "a player on a second connection stays held when the first one leaves" {
@@ -902,4 +1002,23 @@ test "a player on a second connection stays held when the first one leaves" {
     try std.testing.expect(!registered(a));
     try std.testing.expect(held("Holder"));
     try std.testing.expect(registered(b));
+}
+
+test "a member record carries its channel, and one without the field still decodes" {
+    var m = Member{ .in_use = true, .flags = 0x10 };
+    @memcpy(m.name[0..3], "acc");
+    m.name_len = 3;
+    @memcpy(m.display[0..8], "Char*acc");
+    m.display_len = 8;
+    @memcpy(m.channel[0..9], "Diablo II");
+    m.channel_len = 9;
+    var buf: [max_stat + max_status * 2 + max_name + max_channel * 2 + 16]u8 = undefined;
+    const rec = encodeMember(&buf, &m).?;
+    const rm = decodeMember(rec).?;
+    try std.testing.expectEqualStrings("Char*acc", rm.display);
+    try std.testing.expectEqualStrings("Diablo II", rm.channel);
+    // What an instance from before the channel field publishes: everything up to dnd.
+    const old = decodeMember(rec[0 .. rec.len - 1 - 9]).?;
+    try std.testing.expectEqualStrings("Char*acc", old.display);
+    try std.testing.expectEqualStrings("", old.channel);
 }
