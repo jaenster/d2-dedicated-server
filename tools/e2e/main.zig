@@ -3252,6 +3252,178 @@ fn scChatAcrossInstances() Result {
     return .{ .name = name, .status = .pass, .msg = msg("one channel across two instances: user list, talk and whisper (by account and by character) all cross", .{}) };
 }
 
+/// Moderation from the admin API on a realm of two instances: the operator's request lands on one
+/// of them and has to reach players held by the other. The online list, a live MOTD change, a
+/// server-wide announcement, a ban (which also kicks, and refuses the next logon with its reason),
+/// an unban, and a plain kick, each asked of the instance that does NOT hold the player.
+fn scModeration() Result {
+    const name = "moderation";
+    const bin = envOr("REALMD_BIN", "./zig-out/bin/realmd");
+    const channel = "Diablo II";
+    const port_a: u16 = 16112;
+    const port_b: u16 = 17112;
+    const health_a: u16 = 16118;
+    const health_b: u16 = 17118;
+
+    const envs_a = [_]EnvVar{
+        .{ .name = "REALMD_INSTANCE", .value = "ModA" },
+        .{ .name = "REALMD_BNET_PORT", .value = "16112" },
+        .{ .name = "REALMD_HEALTH_PORT", .value = "16118" },
+        .{ .name = "REALMD_GAME_PORT", .value = "0" },
+        .{ .name = "REALMD_GAME_ADDR", .value = "127.0.0.1" },
+    };
+    const a_pid = spawnRealmd(bin, &envs_a, port_a) catch |e| return fail(name, "spawn A {s}", .{@errorName(e)});
+    const envs_b = [_]EnvVar{
+        .{ .name = "REALMD_INSTANCE", .value = "ModB" },
+        .{ .name = "REALMD_BNET_PORT", .value = "17112" },
+        .{ .name = "REALMD_HEALTH_PORT", .value = "17118" },
+        .{ .name = "REALMD_GAME_PORT", .value = "0" },
+        .{ .name = "REALMD_GAME_ADDR", .value = "127.0.0.1" },
+    };
+    const b_pid = spawnRealmd(bin, &envs_b, port_b) catch |e| {
+        _ = kill(a_pid, 15);
+        _ = waitpid(a_pid, null, 0);
+        return fail(name, "spawn B {s}", .{@errorName(e)});
+    };
+    defer {
+        _ = kill(a_pid, 15);
+        _ = kill(b_pid, 15);
+        _ = waitpid(a_pid, null, 0);
+        _ = waitpid(b_pid, null, 0);
+    }
+    _ = waitPort(health_a, 5000);
+    _ = waitPort(health_b, 5000);
+
+    // Alice on A, Bob on B, both in the channel.
+    var a = rc.RealmClient{ .bnet_port = port_a, .d2cs_port = port_a };
+    defer a.close();
+    a.connectBnet() catch |e| return fail(name, "A {s}", .{@errorName(e)});
+    a.auth() catch |e| return fail(name, "A {s}", .{@errorName(e)});
+    a.login("ModAlice") catch |e| return fail(name, "A {s}", .{@errorName(e)});
+    a.enterChatAs("AliceChar", "TypeGuru,AliceChar") catch |e| return fail(name, "A {s}", .{@errorName(e)});
+    a.joinChannel(channel) catch |e| return fail(name, "A {s}", .{@errorName(e)});
+    a.setBnetTimeout(3000);
+
+    var b = rc.RealmClient{ .bnet_port = port_b, .d2cs_port = port_b };
+    defer b.close();
+    b.connectBnet() catch |e| return fail(name, "B {s}", .{@errorName(e)});
+    b.auth() catch |e| return fail(name, "B {s}", .{@errorName(e)});
+    b.login("ModBob") catch |e| return fail(name, "B {s}", .{@errorName(e)});
+    b.enterChatAs("BobChar", "TypeGuru,BobChar") catch |e| return fail(name, "B {s}", .{@errorName(e)});
+    b.joinChannel(channel) catch |e| return fail(name, "B {s}", .{@errorName(e)});
+    b.setBnetTimeout(3000);
+    _ = net.usleep(300_000);
+
+    // 1. The online list on A names Bob, whom only B holds, with his character and channel.
+    var rx: [16384]u8 = undefined;
+    const ro = net.httpRequest(health_a, "GET", "/admin/online", ADMIN_TOKEN, "", &rx) catch |e| return fail(name, "online {s}", .{@errorName(e)});
+    if (ro.status != 200) return fail(name, "online status={d} body={s}", .{ ro.status, ro.body });
+    if (std.mem.indexOf(u8, ro.body, "\"account\":\"ModAlice\"") == null) return fail(name, "online list missing ModAlice: {s}", .{ro.body});
+    if (std.mem.indexOf(u8, ro.body, "\"account\":\"ModBob\",\"character\":\"BobChar\",\"channel\":\"Diablo II\"") == null)
+        return fail(name, "online list on A does not show ModBob (held by B) with character and channel: {s}", .{ro.body});
+
+    // 2. A MOTD set on A is what B serves: the channel MOTD reaches a player joining on B.
+    const rm = net.httpRequest(health_a, "POST", "/admin/motd", ADMIN_TOKEN, "{\"motd\":\"Ladder resets Friday\",\"channel_motd\":\"Be \\\"nice\\\"\"}", &rx) catch |e| return fail(name, "motd {s}", .{@errorName(e)});
+    if (rm.status != 200) return fail(name, "motd status={d} body={s}", .{ rm.status, rm.body });
+    const rg = net.httpRequest(health_b, "GET", "/admin/motd", ADMIN_TOKEN, "", &rx) catch |e| return fail(name, "motd get {s}", .{@errorName(e)});
+    if (std.mem.indexOf(u8, rg.body, "\"motd\":\"Ladder resets Friday\"") == null) return fail(name, "B does not serve the MOTD set on A: {s}", .{rg.body});
+    {
+        var c = rc.RealmClient{ .bnet_port = port_b, .d2cs_port = port_b };
+        defer c.close();
+        c.connectBnet() catch |e| return fail(name, "C {s}", .{@errorName(e)});
+        c.auth() catch |e| return fail(name, "C {s}", .{@errorName(e)});
+        c.login("ModCarol") catch |e| return fail(name, "C {s}", .{@errorName(e)});
+        c.enterChat() catch |e| return fail(name, "C {s}", .{@errorName(e)});
+        c.joinChannel(channel) catch |e| return fail(name, "C {s}", .{@errorName(e)});
+        c.setBnetTimeout(3000);
+        var saw = false;
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            const ev = c.readChatEvent() catch break;
+            if (ev.eid == rc.EID_INFO and std.mem.eql(u8, ev.text, "Be \"nice\"")) {
+                saw = true;
+                break;
+            }
+        }
+        if (!saw) return fail(name, "a player joining on B never got the channel MOTD set on A", .{});
+    }
+
+    // 3. An announcement made on A reaches Alice (on A) and Bob (on B).
+    const ra = net.httpRequest(health_a, "POST", "/admin/announce", ADMIN_TOKEN, "{\"text\":\"Restart in 5 minutes\"}", &rx) catch |e| return fail(name, "announce {s}", .{@errorName(e)});
+    if (ra.status != 200) return fail(name, "announce status={d} body={s}", .{ ra.status, ra.body });
+    for ([_]*rc.RealmClient{ &a, &b }, [_][]const u8{ "Alice", "Bob" }) |cl, who| {
+        var heard = false;
+        var i: usize = 0;
+        while (i < 16) : (i += 1) {
+            const ev = cl.readChatEvent() catch break;
+            if (ev.eid == rc.EID_BROADCAST and std.mem.eql(u8, ev.text, "Restart in 5 minutes")) {
+                heard = true;
+                break;
+            }
+        }
+        if (!heard) return fail(name, "{s} never heard the announcement made on A", .{who});
+    }
+
+    // 4. A ban asked of A closes Bob's connection on B and refuses his next logon, with the reason.
+    const rb = net.httpRequest(health_a, "POST", "/admin/ban", ADMIN_TOKEN, "{\"account\":\"ModBob\",\"reason\":\"spamming trade\"}", &rx) catch |e| return fail(name, "ban {s}", .{@errorName(e)});
+    if (rb.status != 200) return fail(name, "ban status={d} body={s}", .{ rb.status, rb.body });
+    var closed = false;
+    var i: usize = 0;
+    while (i < 32) : (i += 1) {
+        // Whatever was queued before the kick drains first; then the realm closes the socket.
+        _ = b.readChatEvent() catch |e| {
+            if (e == error.SocketClosed) {
+                closed = true;
+                break;
+            }
+            if (e == error.Timeout) break;
+            continue;
+        };
+    }
+    if (!closed) return fail(name, "Bob's connection on B stayed open after a ban asked of A", .{});
+    {
+        var again = rc.RealmClient{ .bnet_port = port_b, .d2cs_port = port_b };
+        defer again.close();
+        again.connectBnet() catch |e| return fail(name, "B again {s}", .{@errorName(e)});
+        again.auth() catch |e| return fail(name, "B again {s}", .{@errorName(e)});
+        var reason_buf: [128]u8 = undefined;
+        const lr = again.loginPwReason("ModBob", "", &reason_buf) catch |e| return fail(name, "banned login {s}", .{@errorName(e)});
+        if (lr.result != 6) return fail(name, "banned logon result={d} want 6 (account closed)", .{lr.result});
+        if (!std.mem.eql(u8, lr.reason, "Account closed: spamming trade")) return fail(name, "banned logon reason '{s}'", .{lr.reason});
+    }
+    const ru = net.httpRequest(health_b, "POST", "/admin/unban", ADMIN_TOKEN, "{\"account\":\"ModBob\"}", &rx) catch |e| return fail(name, "unban {s}", .{@errorName(e)});
+    if (ru.status != 200) return fail(name, "unban status={d} body={s}", .{ ru.status, ru.body });
+    {
+        var again = rc.RealmClient{ .bnet_port = port_a, .d2cs_port = port_a };
+        defer again.close();
+        again.connectBnet() catch |e| return fail(name, "A again {s}", .{@errorName(e)});
+        again.auth() catch |e| return fail(name, "A again {s}", .{@errorName(e)});
+        const lr = again.loginPwResult("ModBob", "") catch |e| return fail(name, "unbanned login {s}", .{@errorName(e)});
+        if (lr != 0) return fail(name, "unbanned logon result={d} want 0", .{lr});
+    }
+
+    // 5. A kick asked of B closes Alice's connection on A.
+    const rk = net.httpRequest(health_b, "POST", "/admin/kick", ADMIN_TOKEN, "{\"account\":\"ModAlice\"}", &rx) catch |e| return fail(name, "kick {s}", .{@errorName(e)});
+    if (rk.status != 200) return fail(name, "kick status={d} body={s}", .{ rk.status, rk.body });
+    if (std.mem.indexOf(u8, rk.body, "\"remote_instances\":1") == null) return fail(name, "kick on B did not ask A: {s}", .{rk.body});
+    closed = false;
+    i = 0;
+    while (i < 32) : (i += 1) {
+        // Whatever was queued before the kick drains first; then the realm closes the socket.
+        _ = a.readChatEvent() catch |e| {
+            if (e == error.SocketClosed) {
+                closed = true;
+                break;
+            }
+            if (e == error.Timeout) break;
+            continue;
+        };
+    }
+    if (!closed) return fail(name, "Alice's connection on A stayed open after a kick asked of B", .{});
+
+    return .{ .name = name, .status = .pass, .msg = msg("across two instances: online list, live MOTD, announcement, ban (kick + refused logon with reason), unban, kick", .{}) };
+}
+
 fn scMultiInstance() Result {
     const name = "multi_instance";
     const bin = envOr("REALMD_BIN", "./zig-out/bin/realmd");
@@ -4041,6 +4213,7 @@ pub fn main() !void {
         only("scSaveDurability", scSaveDurability),
         only("scFriendsPersist", scFriendsPersist),
         only("scChatAcrossInstances", scChatAcrossInstances),
+        only("scModeration", scModeration),
         only("scMultiInstance", scMultiInstance),
     };
 

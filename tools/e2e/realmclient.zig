@@ -169,6 +169,7 @@ pub const EID_JOIN = 0x02;
 pub const EID_LEAVE = 0x03;
 pub const EID_WHISPER = 0x04;
 pub const EID_TALK = 0x05;
+pub const EID_BROADCAST = 0x06;
 pub const EID_CHANNEL = 0x07;
 pub const EID_WHISPERSENT = 0x0a;
 pub const EID_INFO = 0x12;
@@ -344,6 +345,28 @@ pub const RealmClient = struct {
         const result = net.rdU32(r.body, 0);
         if (result == 0) self.account = acct;
         return result;
+    }
+
+    /// Like loginPwResult, but also hands back the reason string an "account closed" (6) carries,
+    /// copied into `dst`.
+    pub fn loginPwReason(self: *RealmClient, acct: []const u8, password: []const u8, dst: []u8) !struct { result: u32, reason: []const u8 } {
+        const fd = self.bnet.?;
+        const dbl = xsha1.doubleHash(CLIENT_TOKEN, self.server_token, xsha1.passwordHash(password));
+        var body: [128]u8 = undefined;
+        var w = net.Writer.init(&body);
+        w.u32v(CLIENT_TOKEN);
+        w.u32v(self.server_token);
+        w.bytes(&dbl);
+        w.cstr(acct);
+        try bncsSend(fd, SID_LOGONRESPONSE2, w.slice());
+        const r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_LOGONRESPONSE2) return error.LogonBadId;
+        const result = net.rdU32(r.body, 0);
+        if (result == 0) self.account = acct;
+        const text = if (r.body.len > 4) std.mem.sliceTo(r.body[4..], 0) else "";
+        const n = @min(text.len, dst.len);
+        @memcpy(dst[0..n], text[0..n]);
+        return .{ .result = result, .reason = dst[0..n] };
     }
 
     /// The pre-1.09 logon up to the key check, as a 1.08 client sends it: CLIENTID2 (answered
