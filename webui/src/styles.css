@@ -289,3 +289,21 @@ button.ghost {
   border-radius: 6px;
   padding: 0.6rem 0.8rem;
 }
+
+.via-op {
+  color: #f0c674;
+  border-color: #8a6d1d;
+}
+.via-banned {
+  color: #ff8a80;
+  border-color: var(--danger);
+}
+.acct > span:first-child {
+  margin-right: auto;
+}
+td.actions {
+  white-space: nowrap;
+}
+td.actions button + button {
+  margin-left: 0.4rem;
+}

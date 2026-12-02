@@ -6,10 +6,12 @@ import {
   type Game,
   type GameServer,
   type Me,
+  type Motd,
+  type Online as OnlineData,
   type Status,
 } from "./api.ts";
 
-type Tab = "overview" | "gameservers" | "games" | "accounts";
+type Tab = "overview" | "online" | "gameservers" | "games" | "accounts" | "messages";
 
 export function App() {
   const [me, setMe] = useState<Me | null>(null);
@@ -113,9 +115,11 @@ function Dashboard(props: { me: Me; onLogout: () => void }) {
   const [tab, setTab] = useState<Tab>("overview");
   const tabs: [Tab, string][] = [
     ["overview", "Overview"],
+    ["online", "Online"],
     ["gameservers", "Game Servers"],
     ["games", "Games"],
     ["accounts", "Accounts"],
+    ["messages", "Messages"],
   ];
   return (
     <div className="app">
@@ -144,6 +148,8 @@ function Dashboard(props: { me: Me; onLogout: () => void }) {
       </header>
       <main>
         {tab === "overview" && <Overview />}
+        {tab === "online" && <Online me={props.me} />}
+        {tab === "messages" && <Messages />}
         {tab === "gameservers" && <GameServers />}
         {tab === "games" && <Games />}
         {tab === "accounts" && <Accounts me={props.me} />}
@@ -291,10 +297,10 @@ function Accounts(props: { me: Me }) {
   const { data, err, reload } = usePoll<{ accounts: Account[] }>(api.accounts);
   const [busy, setBusy] = useState<string | null>(null);
 
-  const toggle = async (a: Account) => {
-    setBusy(a.name);
+  const act = async (name: string, fn: () => Promise<unknown>) => {
+    setBusy(name);
     try {
-      await api.setAdmin(a.name, !a.admin);
+      await fn();
       await reload();
     } catch (e) {
       alert(e instanceof Error ? e.message : String(e));
@@ -302,6 +308,7 @@ function Accounts(props: { me: Me }) {
       setBusy(null);
     }
   };
+  const toggle = (a: Account) => act(a.name, () => api.setAdmin(a.name, !a.admin));
 
   return (
     <section className="cols">
@@ -323,7 +330,42 @@ function Accounts(props: { me: Me }) {
                   <span>
                     {a.name}
                     {a.admin && <span className="via via-sso">admin</span>}
+                    {a.chat_op && <span className="via via-op">chat op</span>}
+                    {a.banned && (
+                      <span className="via via-banned" title={banTitle(a)}>
+                        banned
+                      </span>
+                    )}
                   </span>
+                  <button
+                    className="ghost"
+                    disabled={busy === a.name}
+                    title="the operator badge in chat, from the player's next channel join"
+                    onClick={() => act(a.name, () => api.setChatOp(a.name, !a.chat_op))}
+                  >
+                    {a.chat_op ? "Remove op" : "Chat op"}
+                  </button>
+                  {a.banned ? (
+                    <button
+                      className="ghost"
+                      disabled={busy === a.name}
+                      onClick={() => act(a.name, () => api.unban(a.name))}
+                    >
+                      Unban
+                    </button>
+                  ) : (
+                    <button
+                      className="danger"
+                      disabled={busy === a.name || isSelf}
+                      title={isSelf ? "you can't ban yourself" : undefined}
+                      onClick={() => {
+                        const b = askBan(a.name);
+                        if (b) act(a.name, () => api.ban(a.name, b.reason, b.minutes));
+                      }}
+                    >
+                      Ban
+                    </button>
+                  )}
                   <button
                     className={a.admin ? "ghost" : ""}
                     disabled={busy === a.name || (a.admin && isSelf)}
@@ -347,6 +389,182 @@ function Accounts(props: { me: Me }) {
       <div className="forms">
         <CreateAccount onDone={reload} />
         <CopyChar />
+      </div>
+    </section>
+  );
+}
+
+function banTitle(a: Account): string {
+  const until =
+    a.ban_until === 0 || a.ban_until === null
+      ? "until unbanned"
+      : `until ${new Date(a.ban_until * 1000).toLocaleString()}`;
+  return a.ban_reason ? `${until}: ${a.ban_reason}` : until;
+}
+
+// A ban needs a reason (shown to the player when the logon is refused) and a length. Prompts keep
+// this to one click and two answers; null when the operator backs out.
+function askBan(account: string): { reason: string; minutes: number } | null {
+  const reason = prompt(`Ban ${account}: reason (shown to the player when they try to log on)`, "");
+  if (reason === null) return null;
+  const len = prompt("Length in minutes (0 or empty: until unbanned)", "0");
+  if (len === null) return null;
+  const minutes = Number(len.trim() || "0");
+  if (!Number.isInteger(minutes) || minutes < 0) {
+    alert("Length must be a whole number of minutes.");
+    return null;
+  }
+  return { reason, minutes };
+}
+
+function ago(since: number): string {
+  const s = Math.max(0, Math.floor(Date.now() / 1000) - since);
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+// Everyone logged on, on every instance. Kick and ban act wherever the player is held.
+function Online(props: { me: Me }) {
+  const { data, err, reload } = usePoll<OnlineData>(api.online);
+  const [busy, setBusy] = useState<string | null>(null);
+  const act = async (name: string, fn: () => Promise<unknown>) => {
+    setBusy(name);
+    try {
+      await fn();
+      // The kicked connections close on their own threads (and maybe on another instance), so
+      // give them a moment before asking again.
+      setTimeout(reload, 500);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  if (err) return <Banner msg={err} />;
+  if (!data) return <p className="muted">Loading...</p>;
+  if (data.online.length === 0) return <Empty msg="Nobody is logged on." />;
+  return (
+    <section>
+      <p className="muted">
+        {data.online.length} logged on. A kick closes the player's realm connections; a game they
+        are in runs until they leave it.
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Account</th>
+            <th>Character</th>
+            <th>Where</th>
+            <th>Instance</th>
+            <th>Online for</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {data.online.map((o) => {
+            const isSelf = o.account.toLowerCase() === props.me.name.toLowerCase();
+            return (
+              <tr key={o.account}>
+                <td>{o.account}</td>
+                <td>{o.character || <span className="muted">-</span>}</td>
+                <td>
+                  {o.game ? (
+                    <>game <b>{o.game}</b></>
+                  ) : o.channel ? (
+                    <>channel <b>{o.channel}</b></>
+                  ) : (
+                    <span className="muted">character screen</span>
+                  )}
+                </td>
+                <td className="mono" title={`${o.connections} connection(s)`}>
+                  {o.instance}
+                </td>
+                <td>{ago(o.since)}</td>
+                <td className="actions">
+                  <button
+                    className="ghost"
+                    disabled={busy === o.account}
+                    onClick={() =>
+                      confirm(`Kick ${o.account}?`) && act(o.account, () => api.kick(o.account))
+                    }
+                  >
+                    Kick
+                  </button>
+                  <button
+                    className="danger"
+                    disabled={busy === o.account || isSelf}
+                    onClick={() => {
+                      const b = askBan(o.account);
+                      if (b) act(o.account, () => api.ban(o.account, b.reason, b.minutes));
+                    }}
+                  >
+                    Ban
+                  </button>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+// The two messages of the day and the server-wide announcement. Changes apply on every instance
+// without a restart.
+function Messages() {
+  const [m, setM] = useState<Motd | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  useEffect(() => {
+    api.motd().then(setM, (e) => setErr(e instanceof Error ? e.message : String(e)));
+  }, []);
+  if (err) return <Banner msg={err} />;
+  if (!m) return <p className="muted">Loading...</p>;
+  return (
+    <section className="cols">
+      <div className="forms">
+        <ActionForm
+          title="Message of the day"
+          submitLabel="Save"
+          onSubmit={async () => {
+            setM(await api.setMotd({ motd: m.motd, channel_motd: m.channel_motd }));
+            return "Saved. New logons see it within a few seconds.";
+          }}
+        >
+          <label className="muted">Chat screen (shown at logon)</label>
+          <input
+            maxLength={200}
+            value={m.motd}
+            onChange={(e) => setM({ ...m, motd: e.target.value })}
+          />
+          <label className="muted">Channel (shown on first channel join; empty sends nothing)</label>
+          <input
+            maxLength={200}
+            value={m.channel_motd}
+            onChange={(e) => setM({ ...m, channel_motd: e.target.value })}
+          />
+        </ActionForm>
+      </div>
+      <div className="forms">
+        <ActionForm
+          title="Announce"
+          submitLabel="Send to everyone"
+          disabled={!text.trim()}
+          onSubmit={async () => {
+            const r = await api.announce(text.trim());
+            setText("");
+            return `Sent: ${r.local} here, ${r.remote_instances} other instance(s) asked.`;
+          }}
+        >
+          <input
+            maxLength={200}
+            placeholder="one line, to everyone in chat or in a game"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+          />
+        </ActionForm>
       </div>
     </section>
   );
