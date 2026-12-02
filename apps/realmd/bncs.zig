@@ -1426,7 +1426,9 @@ fn handleFriendCmd(c: *Conn, tag: []const u8, fc: friendcmd.Cmd) void {
     }
 }
 
-// SID_QUERYREALMS (0x34, pre-1.09) and SID_QUERYREALMS2 (0x40) answer with the same layout.
+// SID_QUERYREALMS (0x34, pre-1.09) and SID_QUERYREALMS2 (0x40) share the header, the realm count
+// and the name/description strings; the per-realm fields in between differ (seven dwords for 0x34,
+// one for 0x40).
 fn onQueryRealms(c: *Conn, tag: []const u8, id: u8) void {
     if (trace_packets) log.line(tag, "query realms -> {s}", .{realm_name});
     var buf: [256]u8 = undefined;

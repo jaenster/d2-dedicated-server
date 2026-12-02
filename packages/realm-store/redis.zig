@@ -1316,22 +1316,41 @@ fn updateGamePlayers(gameid: u32, set: ?u16, drop: u16, add: u16) bool {
     var gk: [128]u8 = undefined;
     const gamekey = std.mem.print(&gk, prefix ++ "game:{s}", .{ncopy[0..name.len]}) catch return false;
 
-    const rep = command(s, &r, &.{ "GET", gamekey }) orelse return false;
-    const val = switch (rep) {
-        .bulk => |b| b orelse return false,
-        else => return false,
-    };
-    var rec = parseGame(val) orelse return false;
-    rec.players = if (set) |p| p else rec.players -| drop +| add;
-    var vb: [game_rec_max]u8 = undefined;
-    const body = formatGame(&vb, rec, rec.pw(), rec.desc()) orelse return false;
-    // XX: the lock only covers this process. Another realmd may have deleted the game since the GET,
-    // and a plain SET would bring it back without a TTL. A nil reply means it was gone.
-    return switch (command(s, &r, &.{ "SET", gamekey, body, "XX", "KEEPTTL" }) orelse return false) {
-        .status, .int => true,
-        .bulk => |b| b != null,
-        .array_len, .err => false,
-    };
+    // The lock only covers this process. Another realmd may close the game, re-create one under the
+    // same name or change its count between the GET and the write, so the write is a compare-and-set
+    // against the record just read, in one script. 0: the game is gone (a plain SET would bring it
+    // back without a TTL). -1: the record changed since the GET, read it again.
+    const cas =
+        \\local cur = redis.call('GET', KEYS[1])
+        \\if not cur then return 0 end
+        \\if cur ~= ARGV[1] then return -1 end
+        \\redis.call('SET', KEYS[1], ARGV[2], 'KEEPTTL')
+        \\return 1
+    ;
+    for (0..3) |_| {
+        const rep = command(s, &r, &.{ "GET", gamekey }) orelse return false;
+        const val = switch (rep) {
+            .bulk => |b| b orelse return false,
+            else => return false,
+        };
+        // Copy out of the reader buffer: the script call below sends it back as the expected value.
+        var ob: [game_rec_max]u8 = undefined;
+        if (val.len > ob.len) return false;
+        @memcpy(ob[0..val.len], val);
+        const old = ob[0..val.len];
+        var rec = parseGame(old) orelse return false;
+        // byid and the record are two keys: a game re-created under this name since the first GET
+        // is not the one asked about.
+        if (rec.gameid != gameid) return false;
+        rec.players = if (set) |p| p else rec.players -| drop +| add;
+        var vb: [game_rec_max]u8 = undefined;
+        const body = formatGame(&vb, rec, rec.pw(), rec.desc()) orelse return false;
+        switch (command(s, &r, &.{ "EVAL", cas, "1", gamekey, old, body }) orelse return false) {
+            .int => |n| if (n >= 0) return n == 1,
+            else => return false,
+        }
+    }
+    return false;
 }
 
 /// Look up the game name for an engine gameid via the byid index, then delete the
@@ -3666,6 +3685,26 @@ test "a join counted after the game closed does not list the game again" {
     removeGameById(0x7e57); // CLOSEGAME while a join waits for its seat
     try std.testing.expect(!bumpGamePlayers(0x7e57, 1));
     try std.testing.expect(findGame("closed race") == null);
+}
+
+test "a count meant for a closed game does not land on one re-created under its name" {
+    try testRedis();
+    defer removeGameById(0x7e59);
+    defer removeGameById(0x7e58);
+    try std.testing.expect(registerGame("Name Reuse", 0x7e58, .{ 10, 0, 0, 1 }, 4000, 9, 1, 0, 0, "", "d", 8, 60));
+    removeGameById(0x7e58);
+    try std.testing.expect(registerGame("Name Reuse", 0x7e59, .{ 10, 0, 0, 1 }, 4000, 9, 1, 0, 0, "", "d", 8, 60));
+    {
+        // The old game's index entry as another realmd's update read it, before the close.
+        const s = acquire();
+        defer release(s);
+        var r: Reader = undefined;
+        _ = command(s, &r, &.{ "SET", prefix ++ "game:byid:7e58", "name reuse" });
+    }
+    try std.testing.expect(!bumpGamePlayers(0x7e58, 1));
+    try std.testing.expectEqual(@as(u16, 1), findGame("name reuse").?.players);
+    try std.testing.expect(bumpGamePlayers(0x7e59, 1));
+    try std.testing.expectEqual(@as(u16, 2), findGame("name reuse").?.players);
 }
 
 test "the last seat goes to one join only" {
