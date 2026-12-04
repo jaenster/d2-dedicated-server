@@ -142,6 +142,11 @@ pub const Spec = struct {
     callback_tail: bool = false,
     /// Non-null when this build's game-data object must be taken from D2Client rather than built.
     client_game_data: ?ClientGameData = null,
+    /// Whether `fpLeaveGame`'s stack arguments are known to carry the character name (6th) and the
+    /// account (11th), read off this build's own call sites. The count alone does not say it: 1.13c
+    /// pushes 18 in an order nobody has mapped. Off, a host does not report the leave from the
+    /// engine and the game's close frees the seat instead.
+    leave_game_names: bool = false,
 };
 
 const classic_modules = [_][:0]const u8{ "Storm.dll", "Fog.dll", "D2Lang.dll", "D2CMP.dll", "D2Common.dll", "D2Net.dll", "D2Game.dll" };
@@ -201,14 +206,18 @@ pub fn spec(comptime v: Version) Spec {
         // 1.09b is a hybrid, not an early 1.09d: it keeps 1.06b-through-1.08's 12-argument
         // fpLeaveGame and dispatches 0x20, which 1.09d never reaches, while 1.09d added 0x3C.
         .v109b => .{ .name = "1.09b", .fog = .lod, .expansion = true, .modules = &lod_modules, .stack_args = callbacks.v109b },
-        .v107 => .{ .name = "1.07", .fog = .lod, .expansion = true, .modules = &lod_modules, .stack_args = callbacks.v107 },
-        .v108 => .{ .name = "1.08", .fog = .lod, .expansion = true, .modules = &lod_modules, .stack_args = callbacks.v108 },
+        // fpLeaveGame @0x6fc62b25: name = client+0x0d (6th), account = client+0x1d (11th).
+        .v107 => .{ .name = "1.07", .fog = .lod, .expansion = true, .modules = &lod_modules, .stack_args = callbacks.v107, .leave_game_names = true },
+        // fpLeaveGame @0x6fc62b15: the same twelve pushes as 1.07.
+        .v108 => .{ .name = "1.08", .fog = .lod, .expansion = true, .modules = &lod_modules, .stack_args = callbacks.v108, .leave_game_names = true },
         .v109d => .{
             .name = "1.09d",
             .fog = .lod,
             .expansion = true,
             .modules = &lod_modules,
             .stack_args = callbacks.v109d,
+            // fpLeaveGame @0x6fc32c2f: thirteen pushes, the name and account still 6th and 11th.
+            .leave_game_names = true,
             // Verified to work and deliberately OFF: passing D2Client's object instead of ours
             // changes nothing about the fault this build hits, and switching it on costs the
             // minimal tree five modules it does not ship. Turn both lines on together.

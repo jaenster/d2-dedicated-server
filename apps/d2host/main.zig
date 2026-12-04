@@ -238,6 +238,10 @@ fn Binding(comptime version: d2version.Version) type {
     // body serve 1.10f's five-argument fpFindPlayerToken and 1.09d's three.
     comptime {
         assertReads(version, .fpFindPlayerToken, 2, "findPlayerToken reads game_id and account");
+        if (cb.dispatches(spec.stack_args, .fpEnterGame))
+            assertReads(version, .fpEnterGame, 2, "enterGame reads class and level");
+        if (spec.leave_game_names)
+            assertReads(version, .fpLeaveGame, 11, "leaveGame reads the name (6th) and account (11th)");
         // The probe names no stack parameters at all, so the floor only binds a real handler —
         // and the two shapes read a different number of them.
         if (!probing)
@@ -400,6 +404,47 @@ fn Binding(comptime version: d2version.Version) type {
             return 1;
         }
 
+        /// Slot 0x14, a player is in the game. `__fastcall`, ECX = game id, EDX = the character
+        /// name (client+0x0d), then class and level. 1.07, 1.08 and 1.09d all build it that way:
+        /// class is pushed as a word in a dword, so the high half is whatever the register held.
+        pub fn enterGame(ecx: usize, edx: usize, class: usize, level: usize) callconv(.c) usize {
+            playerEntered(@truncate(ecx), cstr(edx), @truncate(level), class & 0xffff);
+            return 0;
+        }
+
+        /// Slot 0x04, a player left. ECX = game data, EDX = game id, then class, level, the
+        /// experience halves, status, the name, the portrait, an unlock flag, two zeros and the
+        /// account; later builds push more after it.
+        pub fn leaveGame(
+            ecx: usize,
+            edx: usize,
+            class: usize,
+            level: usize,
+            exp_lo: usize,
+            exp_hi: usize,
+            status: usize,
+            char: usize,
+            portrait: usize,
+            unlock: usize,
+            zero1: usize,
+            zero2: usize,
+            account: usize,
+        ) callconv(.c) usize {
+            _ = .{ ecx, class, level, exp_lo, exp_hi, status, portrait, unlock, zero1, zero2 };
+            playerLeft(@truncate(edx), cstr(char), cstr(account));
+            return 0;
+        }
+
+        fn enterGameSlot() ?*const anyopaque {
+            if (comptime !cb.dispatches(spec.stack_args, .fpEnterGame)) return stubFor(.fpEnterGame, "pfEnterGame");
+            return @ptrCast(&fastcall.Callback2(cb.stackArgs(spec.stack_args, .fpEnterGame), enterGame).shim);
+        }
+
+        fn leaveGameSlot() ?*const anyopaque {
+            if (comptime !spec.leave_game_names) return stubFor(.fpLeaveGame, "pfLeaveGame");
+            return @ptrCast(&fastcall.Callback2(cb.stackArgs(spec.stack_args, .fpLeaveGame), leaveGame).shim);
+        }
+
         /// A reporting stub for a slot this version dispatches, or null for one it never does.
         /// Null is the honest answer to "never dispatched": every dispatch site the scan found
         /// reads the slot and branches on it, so a null cannot be called by accident — whereas a
@@ -433,7 +478,9 @@ fn Binding(comptime version: d2version.Version) type {
                     cb.stackArgs(spec.stack_args, .fpCloseGame),
                     closeGame,
                 ).shim),
-                .leave_game = stubFor(.fpLeaveGame, "pfLeaveGame"),
+                // Who is in which game. The realm's roster, its seats and its player count all come
+                // from these two; while they only reported, a pre-1.14 game listed nobody.
+                .leave_game = leaveGameSlot(),
                 // The one slot that is a real implementation rather than a report: it drives every join.
                 .get_database_character = if (probing) @ptrCast(&fastcall.Callback2(
                     cb.stackArgs(spec.stack_args, .fpGetDatabaseCharacter),
@@ -454,7 +501,7 @@ fn Binding(comptime version: d2version.Version) type {
                     saveDatabaseCharacter,
                 ).shim),
                 .server_log_message = @ptrCast(&serverLogMessage),
-                .enter_game = stubFor(.fpEnterGame, "pfEnterGame"),
+                .enter_game = enterGameSlot(),
                 .find_player_token = @ptrCast(&fastcall.Callback2(
                     cb.stackArgs(spec.stack_args, .fpFindPlayerToken),
                     findPlayerToken,
@@ -1046,6 +1093,7 @@ fn closeGame(ecx: usize, edx: usize) callconv(.c) usize {
     _ = edx;
     const gid: u32 = @truncate(ecx);
     sayFmt("d2host: pfCloseGame — game {d} ended", .{gid});
+    presence.dropGame(gid);
     if (live_games > 0) live_games -= 1;
     health.games_destroyed +%= 1;
     if (realmConfigured() and gid != 0) {
@@ -1055,6 +1103,75 @@ fn closeGame(ecx: usize, edx: usize) callconv(.c) usize {
         _ = store.pushEvent(std.mem.asBytes(&c), event_cap, event_ttl_s);
     }
     return 0;
+}
+
+// ── who is in the games ──────────────────────────────────────────────────────
+//
+// The same UPDATEGAMEINFO the 1.14d server sends: ENTER and LEAVE as the engine reports them, and a
+// PRESENT for everyone still in a game every `presence.interval_ms`, so a lost notice is put right.
+// Callbacks and the repeat both run on the frame loop's thread, so the table needs no lock.
+
+var presence: store.presence.Table = .{};
+
+extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+
+fn cstr(p: usize) []const u8 {
+    if (p == 0) return "";
+    const s: [*]const u8 = @ptrFromInt(p);
+    var n: usize = 0;
+    while (n < 32 and s[n] != 0) n += 1; // a name is 15, an account 15; never run past a field
+    return s[0..n];
+}
+
+fn playerEntered(gid: u32, char: []const u8, level: u32, class: u32) void {
+    var ab: [seats.max_account]u8 = undefined;
+    // The engine does not pass the account here; the realm's JOINGAME staged it.
+    const acct = accountFor(char, &ab) orelse "";
+    presence.enter(gid, acct, char, level, class);
+    const n = presence.countIn(gid);
+    sayFmt("d2host: game {d} + {s} (level {d}), {d} in it", .{ gid, char, level, n });
+    sendGameInfo(proto.GAMEINFO_ENTER, gid, n, level, class, char, acct);
+}
+
+fn playerLeft(gid: u32, char: []const u8, from_engine: []const u8) void {
+    var ab: [seats.max_account]u8 = undefined;
+    const acct = if (store.keyable(from_engine)) from_engine else accountFor(char, &ab) orelse "";
+    presence.leave(gid, char);
+    const n = presence.countIn(gid);
+    sayFmt("d2host: game {d} - {s}, {d} left in it", .{ gid, char, n });
+    sendGameInfo(proto.GAMEINFO_LEAVE, gid, n, 0, 0, char, acct);
+}
+
+fn repeatPresence() void {
+    if (!presence.due(GetTickCount64())) return;
+    for (&presence.items) |*e| {
+        if (!e.used) continue;
+        sendGameInfo(proto.GAMEINFO_PRESENT, e.gameid, presence.countIn(e.gameid), e.level, e.class, e.charName(), e.accountName());
+    }
+}
+
+/// UPDATEGAMEINFO: the fixed part, then the character and the account as cstrs.
+fn sendGameInfo(flag: u32, gid: u32, players: u32, level: u32, class: u32, char: []const u8, acct: []const u8) void {
+    if (!realmConfigured() or gid == 0 or char.len == 0) return;
+    var buf: [@sizeOf(proto.UpdateGameInfo) + 24 + 40]u8 = undefined;
+    var r = std.mem.zeroes(proto.UpdateGameInfo);
+    r.flag = flag;
+    r.gameid = gid;
+    r.players = players;
+    r.charlevel = level;
+    r.charclass = class;
+    var total: usize = @sizeOf(proto.UpdateGameInfo);
+    const cn: usize = @min(char.len, 23);
+    @memcpy(buf[total..][0..cn], char[0..cn]);
+    buf[total + cn] = 0;
+    total += cn + 1;
+    const an: usize = @min(acct.len, 32);
+    @memcpy(buf[total..][0..an], acct[0..an]);
+    buf[total + an] = 0;
+    total += an + 1;
+    r.h = proto.header(.updategameinfo, @intCast(total), 0);
+    @memcpy(buf[0..@sizeOf(proto.UpdateGameInfo)], std.mem.asBytes(&r));
+    _ = store.pushEvent(buf[0..total], event_cap, event_ttl_s);
 }
 
 /// Slot 0x54, `__fastcall(FILETIME *out)` — the one appended slot 1.13c and 1.14d call, and neither
@@ -1977,6 +2094,7 @@ fn createGame(comptime version: d2version.Version, d2game: HMODULE) !void {
         health.games_live = live_games;
         if (realmConfigured()) {
             pumpRealm();
+            repeatPresence();
             // ~5s at 50ms a frame. The record carries a 90s TTL, so missing a few beats under
             // load takes this server out of rotation rather than handing the realm a stale route.
             if (i - last_beat >= 100) {
