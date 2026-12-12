@@ -386,7 +386,13 @@ fn gameFindPlayerByName(name_ptr: [*:0]const u8, out: ?[*]u8) callconv(.c) u32 {
 var req_pending = std.atomic.Value(bool).init(false);
 var req_done = std.atomic.Value(bool).init(false);
 var req_name: [36]u8 = undefined;
-var req_desc: [36]u8 = undefined;
+/// GAME_SendGameInit takes a client name here (D2MOO, Game.cpp). Keep using the
+/// description as its source, but reserve the last byte of D2ClientStrc.szName
+/// for the terminator. The realm keeps the full game description.
+/// The 16 bytes are inferred from D2MOO, a Windows reconstruction; the destination
+/// of argument five in the Mac engine's create path would confirm the size.
+var req_creator: [creator_name_len]u8 = undefined;
+const creator_name_len = 16;
 var req_flags: u32 = 0;
 var req_result: u32 = p.CREATE_FAILED;
 var req_gameid: u32 = 0;
@@ -611,7 +617,7 @@ fn holdOne(s: *Slot) void {
 }
 
 /// The 0x67 handler's call, with the packet's fields spelled out. Everything but the name, the
-/// description and the flags is the constant that path passes for a plain expansion game.
+/// creator name and the flags is the constant that path passes for a plain expansion game.
 fn runCreate(slot: *Slot) void {
     req_gameid = 0;
     // The engine files a new game in `gpGameTable[1]`, and `QSERVER_GenerateGameToken` only issues
@@ -622,7 +628,7 @@ fn runCreate(slot: *Slot) void {
         name: [*:0]const u8,
         a2: u32,
         a3: u32,
-        desc: [*:0]const u8,
+        client_name: [*:0]const u8,
         a5: u32,
         flags: u32,
         a7: u32,
@@ -634,7 +640,7 @@ fn runCreate(slot: *Slot) void {
         a13: u32,
     ) callconv(.c) void;
     const create: *const Create = @ptrFromInt(image.at(addr.game_create));
-    create(0, @ptrCast(&req_name), 0, 1, @ptrCast(&req_desc), 0, req_flags, 0, 0, 0, 0, 0, 0, 0);
+    create(0, @ptrCast(&req_name), 0, 1, @ptrCast(&req_creator), 0, req_flags, 0, 0, 0, 0, 0, 0, 0);
 
     const singleton: *const u32 = @ptrFromInt(image.at(addr.last_gameid));
     const id = singleton.*;
@@ -804,7 +810,8 @@ fn onCreateGame(seq: u32, body: []const u8) void {
         var off: usize = 4;
         copyz(&req_name, readCStr(body, &off));
         _ = readCStr(body, &off); // password: the realm already matched it
-        copyz(&req_desc, readCStr(body, &off));
+        // The description, as the creating client's name: see `req_creator`.
+        copyz(&req_creator, readCStr(body, &off));
         req_flags = gameFlags(body[2], body[1] != 0, body[3] != 0, body[0] != 0);
 
         req_done.store(false, .release);
@@ -1043,6 +1050,23 @@ fn note(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
     const s = std.mem.print(&buf, fmt, args) catch return;
     _ = std.c.write(2, s.ptr, s.len);
+}
+
+test "the create call's client name never outgrows the engine's 16-byte field" {
+    var name: [creator_name_len]u8 = undefined;
+    // The last byte must always be a terminator.
+    copyz(&name, "sixteen chars ok");
+    try std.testing.expectEqualStrings("sixteen chars o", cstr(&name));
+    try std.testing.expectEqual(@as(u8, 0), name[creator_name_len - 1]);
+    // A longer value uses the same limit.
+    copyz(&name, "a description of 35 characters, max");
+    try std.testing.expectEqualStrings("a description o", cstr(&name));
+    try std.testing.expectEqual(@as(u8, 0), name[creator_name_len - 1]);
+    // Values of up to fifteen bytes pass unchanged.
+    copyz(&name, "fifteen chars..");
+    try std.testing.expectEqualStrings("fifteen chars..", cstr(&name));
+    copyz(&name, "");
+    try std.testing.expectEqualStrings("", cstr(&name));
 }
 
 test "host:port parses into octets and a port" {
