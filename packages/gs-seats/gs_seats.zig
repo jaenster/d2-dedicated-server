@@ -268,6 +268,63 @@ pub fn releaseByGame(gameid: u32) usize {
     return n;
 }
 
+/// The game holding this character's seat, including one still waiting for its final save.
+pub fn seatedGame(charname: []const u8) ?u32 {
+    const slot = find(charname) orelse return null;
+    return if (slot.seated.load(.acquire)) slot.gameid else null;
+}
+
+/// What `releaseByGameSettled` did for one game.
+pub const Settled = struct {
+    /// Seats freed: their last save is safe, so the entry may now be recycled.
+    released: usize = 0,
+    /// Seats kept, because `settle` could not make their last save safe yet. Ask again later.
+    held: usize = 0,
+};
+
+/// Release every seat `gameid` still holds, but each one only once `settle` says that character's
+/// last save is safe — written to the store, refused as stale, or there being nothing to write.
+///
+/// The order is the point. A released seat is the first thing a later join may recycle, and a
+/// recycled entry forgets the account the departing player's save has to be filed under. So the
+/// save goes first and the seat second, and a save that could not be written (the store did not
+/// answer) keeps the seat — and with it the account — until a later call succeeds.
+///
+/// `settle` is called with the character and account borrowed for the duration of the call; the
+/// same single-writer rule as `forEachRemembered` makes that safe. The caller must run this on the
+/// thread that writes the table (`remember`/`seat`), so a rejoin cannot move the entry to another
+/// game halfway through.
+pub fn releaseByGameSettled(
+    gameid: u32,
+    ctx: anytype,
+    settle: *const fn (@TypeOf(ctx), charname: []const u8, account: []const u8) bool,
+) Settled {
+    var r: Settled = .{};
+    for (&entries) |*slot| {
+        if (!slot.ready.load(.acquire)) continue;
+        if (slot.gameid != gameid) continue;
+        if (!slot.seated.load(.acquire)) continue;
+        if (!settle(ctx, slot.char[0..slot.char_len], slot.account[0..slot.account_len])) {
+            r.held += 1;
+            continue;
+        }
+        slot.idle_since_ms = ticks();
+        slot.seated.store(false, .release);
+        r.released += 1;
+    }
+    return r;
+}
+
+/// How many seats are held right now. For logs and tests: a number that only ever grows is the
+/// leak this table used to have.
+pub fn seatedCount() usize {
+    var n: usize = 0;
+    for (&entries) |*slot| {
+        if (slot.ready.load(.acquire) and slot.seated.load(.acquire)) n += 1;
+    }
+    return n;
+}
+
 /// Resolve the account for a character (case-insensitive), copied into `out`. Null if unknown.
 ///
 /// Copied, not borrowed: the table is written by other threads, so a slice into it can be
@@ -650,4 +707,100 @@ test "an unknown character has no version to fence on" {
     try testing.expectEqual(@as(u64, 0), version("Nobody"));
     setVersion("Nobody", 5); // must not create an entry
     try testing.expectEqual(@as(u64, 0), version("Nobody"));
+}
+
+// ── seat release: the leak ───────────────────────────────────────────────────
+//
+// A table full of seated characters can only serve returning characters.
+
+const AlwaysSafe = struct {
+    var calls: usize = 0;
+    fn settle(_: void, charname: []const u8, account: []const u8) bool {
+        std.debug.assert(charname.len > 0 and account.len > 0);
+        calls += 1;
+        return true;
+    }
+};
+
+test "more than a table's worth of characters can seat and leave one after another" {
+    resetForTest();
+    AlwaysSafe.calls = 0;
+    var nb: [16]u8 = undefined;
+    var ab: [16]u8 = undefined;
+    const rounds = capacity * 4 + 7;
+    for (0..rounds) |i| {
+        // One game per character, the way a single-slot server runs: join, play, game closes.
+        const game: u32 = @intCast(i + 1);
+        try testing.expect(remember(0, game, nameFor(&nb, i), acct(&ab, i), ""));
+        seat(nameFor(&nb, i));
+        try testing.expectEqual(@as(usize, 1), seatedCount());
+        advanceClock(1000);
+        const r = releaseByGameSettled(game, {}, AlwaysSafe.settle);
+        try testing.expectEqual(@as(usize, 1), r.released);
+        try testing.expectEqual(@as(usize, 0), r.held);
+        try testing.expectEqual(@as(usize, 0), seatedCount());
+        // The departing player's account is still there for the save that follows the close.
+        var out: [max_account]u8 = undefined;
+        try testing.expectEqualStrings(acct(&ab, i), accountForChar(nameFor(&nb, i), &out).?);
+    }
+    try testing.expectEqual(@as(usize, rounds), AlwaysSafe.calls);
+}
+
+test "without a release the table fills, which is the refusal the server logged" {
+    // The regression this file guards: the old server path. Seated and never released, the
+    // (capacity+1)th distinct character is refused.
+    resetForTest();
+    var nb: [16]u8 = undefined;
+    var ab: [16]u8 = undefined;
+    for (0..capacity) |i| {
+        try testing.expect(remember(0, @intCast(i + 1), nameFor(&nb, i), acct(&ab, i), ""));
+        seat(nameFor(&nb, i));
+    }
+    try testing.expect(!remember(0, 999, "OneTooMany", "acct_x", ""));
+}
+
+test "a seat whose last save is not safe yet is held, and freed by a later settle" {
+    resetForTest();
+    const Flaky = struct {
+        var store_up = false;
+        fn settle(_: void, charname: []const u8, account: []const u8) bool {
+            _ = charname;
+            _ = account;
+            return store_up;
+        }
+    };
+    try testing.expect(remember(0, 42, "Hero", "alice", ""));
+    seat("Hero");
+
+    Flaky.store_up = false;
+    const first = releaseByGameSettled(42, {}, Flaky.settle);
+    try testing.expectEqual(@as(usize, 0), first.released);
+    try testing.expectEqual(@as(usize, 1), first.held);
+    try testing.expectEqual(@as(?u32, 42), seatedGame("Hero"));
+
+    // Still seated, so a full table of newcomers cannot recycle it and lose its account.
+    var nb: [16]u8 = undefined;
+    var ab: [16]u8 = undefined;
+    for (0..capacity * 2) |i| _ = remember(0, 500, nameFor(&nb, i), acct(&ab, i), "");
+    var out: [max_account]u8 = undefined;
+    try testing.expectEqualStrings("alice", accountForChar("Hero", &out).?);
+
+    Flaky.store_up = true;
+    const second = releaseByGameSettled(42, {}, Flaky.settle);
+    try testing.expectEqual(@as(usize, 1), second.released);
+    try testing.expectEqual(@as(usize, 0), second.held);
+    try testing.expect(seatedGame("Hero") == null);
+}
+
+test "a settled close leaves a character that rejoined another game seated" {
+    // The same character closed out of game 1 after the realm had already moved it to game 2: the
+    // rejoin rewrote its entry's game, so the close of game 1 must not free the seat in game 2.
+    resetForTest();
+    try testing.expect(remember(0, 1, "Hero", "alice", ""));
+    seat("Hero");
+    try testing.expect(remember(0, 2, "Hero", "alice", ""));
+    seat("Hero");
+    const r = releaseByGameSettled(1, {}, AlwaysSafe.settle);
+    try testing.expectEqual(@as(usize, 0), r.released);
+    try testing.expectEqual(@as(?u32, 2), seatedGame("Hero"));
 }

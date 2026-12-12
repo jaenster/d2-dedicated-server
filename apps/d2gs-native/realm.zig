@@ -456,9 +456,14 @@ pub fn pump() void {
     for (&slots) |*s| {
         if (s.gameid == 0) continue;
         if (s.phase != .released and gameIsAlive(s.gameid)) continue;
-        sendCloseGame(s.join_id);
-        note("d2gs-native: CLOSEGAME gameid={d} ({d} game(s) left)\n", .{ s.join_id, liveGames() - 1 });
+        // A full queue means final saves are still pending. Keep the slot and retry next
+        // tick rather than losing the only notification that can release these seats.
+        const cell = freeCloseCell() orelse continue;
+        const id = s.join_id;
         s.* = .{};
+        cell.store(id, .release);
+        sendCloseGame(id);
+        note("d2gs-native: CLOSEGAME gameid={d} ({d} game(s) left)\n", .{ id, liveGames() });
     }
 }
 
@@ -672,11 +677,32 @@ fn runCreate(slot: *Slot) void {
 const save_poll_ms: i64 = 2000;
 var last_poll_ms: i64 = 0;
 
+/// What happened to the save the engine has on disk for one character.
+const Upload = enum {
+    /// Nothing to send: no file yet, or the same bytes the store already took.
+    nothing,
+    stored,
+    /// The store has a newer copy; ours was refused, which is the correct end for it.
+    stale,
+    /// The store did not answer. The bytes are still on disk and will be offered again.
+    deferred,
+
+    /// Whether the character's last save is somewhere it can no longer be lost, which is what a
+    /// seat release has to wait for.
+    fn safe(self: Upload) bool {
+        return self != .deferred;
+    }
+};
+
 fn uploadOne(_: void, charname: []const u8, account: []const u8) void {
+    _ = upload(charname, account);
+}
+
+fn upload(charname: []const u8, account: []const u8) Upload {
     var buf: [chardb.max_save]u8 = undefined;
     const n = chardb.readEngineSave(charname, &buf);
-    if (n == 0) return; // no save written yet, or one too big to be real
-    if (!dedupe.shouldUpload(charname, buf[0..n])) return;
+    if (n == 0) return .nothing; // no save written yet, or one too big to be real
+    if (!dedupe.shouldUpload(charname, buf[0..n])) return .nothing;
     // Fenced against the version this character was loaded at: the store takes these bytes only if
     // nothing has written the character since. The engine's file on disk is a snapshot of THIS
     // server's session, and without the fence a stale one could land on a newer save made
@@ -685,19 +711,59 @@ fn uploadOne(_: void, charname: []const u8, account: []const u8) void {
         .stored => |ver| {
             seats.setVersion(charname, ver);
             note("d2gs-native: saved {s}/{s} ({d} bytes, v{d})\n", .{ account, charname, n, ver });
+            return .stored;
         },
         .stale => |cur| {
             // The store moved on: another server, an admin, an import. Our file is the OLD copy.
             // Refusing is correct, and it is recorded as uploaded so we stop offering it — the
             // next save the engine writes will be built from live state, not from this file.
             note("d2gs-native: save REFUSED as stale for {s}/{s} — store at v{d}, ours v{d}\n", .{ account, charname, cur, seats.version(charname) });
+            return .stale;
         },
         .unavailable => {
             // The bytes stay on disk and `savededupe` is told to forget them, so the next poll
             // tries again — a store that blinks costs a delay, not a character.
             note("d2gs-native: save DEFERRED for {s}/{s} — the store did not answer, will retry\n", .{ account, charname });
             dedupe.forget(charname);
+            return .deferred;
         },
+    }
+}
+
+/// Games the tick thread has closed whose seats the realm thread still has to release. The tick
+/// thread only records the id; the release itself runs here, on the thread that also runs
+/// `remember`/`seat`, so a rejoin can never move a seat to another game halfway through a release.
+/// Zero is a free cell. Sized for every game slot closing at once, twice over, and a cell is only
+/// reused once its game is fully settled.
+var closed_games: [max_games * 2]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0));
+
+/// Only the tick thread fills cells. The realm thread only clears them.
+fn freeCloseCell() ?*std.atomic.Value(u32) {
+    for (&closed_games) |*c| {
+        if (c.load(.acquire) == 0) return c;
+    }
+    return null;
+}
+
+/// Upload the final save before the entry can be recycled for somebody else.
+fn settleOne(_: void, charname: []const u8, account: []const u8) bool {
+    if (!upload(charname, account).safe()) return false;
+    // No client is coming for a save still parked for this character: the game is gone.
+    chardb.drop(charname);
+    return true;
+}
+
+fn settleClosedGames() void {
+    for (&closed_games) |*c| {
+        const id = c.load(.acquire);
+        if (id == 0) continue;
+        const r = seats.releaseByGameSettled(id, {}, settleOne);
+        if (r.released > 0 or r.held > 0) {
+            note("d2gs-native: CLOSEGAME {d}: released {d} seat(s), {d} held for a save, {d} seated in all\n", .{
+                id, r.released, r.held, seats.seatedCount(),
+            });
+        }
+        if (r.held == 0) c.store(0, .release);
     }
 }
 
@@ -741,6 +807,8 @@ fn thread() void {
                 gsid, public_ip[0], public_ip[1], public_ip[2], public_ip[3], public_port, game_cap,
             });
         }
+        // A rejoin must not clear the previous session's file before it has been uploaded.
+        settleClosedGames();
         var drained: usize = 0;
         while (drained < 8) : (drained += 1) {
             var buf: [1024]u8 = undefined;
@@ -833,6 +901,12 @@ fn onCreateGame(seq: u32, body: []const u8) void {
     });
 }
 
+fn canPlace(gid: u32, charname: []const u8) bool {
+    if (gid > std.math.maxInt(u16) or slotByJoinId(@intCast(gid)) == null) return false;
+    const previous = seats.seatedGame(charname) orelse return true;
+    return slotByJoinId(@truncate(previous)) != null;
+}
+
 /// JOINGAMEREQ: gameid, token, charname\0, account\0, guild\0. It arrives before the client does,
 /// and it is the only place this server is ever told which account a character belongs to — the
 /// GAMELOGON that follows carries the name alone. That is what makes it the moment to fetch the
@@ -845,7 +919,9 @@ fn onJoinGame(seq: u32, body: []const u8) void {
     const account = readCStr(body, &off);
 
     var seated = false;
-    if (charname.len > 0 and account.len > 0) {
+    // Reject an unknown game before remember() can overwrite an existing seat's game
+    // and version. If the previous game has closed, its seat is still waiting for a save.
+    if (charname.len > 0 and account.len > 0 and canPlace(gid, charname)) {
         // Remember WHICH ACCOUNT owns this character before fetching anything. Every save this
         // server later writes is keyed by it, and this packet is the only place it is ever
         // stated — the GAMELOGON that follows carries the name alone.
@@ -885,6 +961,8 @@ fn onJoinGame(seq: u32, body: []const u8) void {
     r.h.seqno = seq; // the reply is keyed by the request's seq, not by ours
     r.result = if (slotByJoinId(@truncate(gid)) != null and seated) 0 else 1;
     r.gameid = gid;
+    // If the game closed during the fetch, its close is queued. The realm thread
+    // will drop the unclaimed save and release the seat on its next pass.
     _ = store.putReply(seq, std.mem.asBytes(&r), reply_ttl_s);
 }
 
@@ -1043,6 +1121,36 @@ fn note(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
     const s = std.mem.print(&buf, fmt, args) catch return;
     _ = std.c.write(2, s.ptr, s.len);
+}
+
+test {
+    _ = chardb;
+}
+
+test "a refused join cannot replace an active seat or a pending final save" {
+    seats.resetForTest();
+    defer seats.resetForTest();
+    defer slots = @splat(.{});
+    slots[0] = .{ .gameid = 100, .join_id = 1 };
+    slots[1] = .{ .gameid = 200, .join_id = 2 };
+    try std.testing.expect(!canPlace(3, "New"));
+    try std.testing.expect(canPlace(1, "Hero"));
+    try std.testing.expect(seats.remember(0, 1, "Hero", "account", ""));
+    seats.seat("Hero");
+    try std.testing.expect(!canPlace(3, "Hero"));
+    try std.testing.expect(canPlace(2, "Hero"));
+    slots[0] = .{};
+    try std.testing.expect(!canPlace(2, "Hero"));
+    seats.release("Hero");
+    try std.testing.expect(canPlace(2, "Hero"));
+}
+
+test "a full close queue admits another game once a save settles" {
+    defer for (&closed_games) |*c| c.store(0, .release);
+    for (0..closed_games.len) |i| freeCloseCell().?.store(@intCast(i + 1), .release);
+    try std.testing.expect(freeCloseCell() == null);
+    closed_games[0].store(0, .release);
+    try std.testing.expect(freeCloseCell().? == &closed_games[0]);
 }
 
 test "host:port parses into octets and a port" {
