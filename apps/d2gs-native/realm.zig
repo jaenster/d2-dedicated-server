@@ -610,8 +610,21 @@ fn holdOne(s: *Slot) void {
     }
 }
 
+/// The difficulty a game was asked for, from the flags `gameFlags` built: bits 12-14
+/// (`GAMEFLAG_DIFFICULTY_BIT` in D2MOO), the bits realmd reads the client's create request with.
+/// Capped at Hell, as realmd caps it.
+fn difficultyOf(flags: u32) u32 {
+    return @min((flags >> 12) & 7, 2);
+}
+
 /// The 0x67 handler's call, with the packet's fields spelled out. Everything but the name, the
-/// description and the flags is the constant that path passes for a plain expansion game.
+/// description, the flags and the difficulty is the constant that path passes for a plain
+/// expansion game.
+///
+/// D2MOO's GAME_SendGameInit assigns argument eleven (nDifficulty) directly to the
+/// game. The flags alone do not set the difficulty reported in the 0x01 packet.
+/// Inferred from that Windows reconstruction; a trace of argument eleven and the 0x01
+/// difficulty byte on the Mac engine would confirm it.
 fn runCreate(slot: *Slot) void {
     req_gameid = 0;
     // The engine files a new game in `gpGameTable[1]`, and `QSERVER_GenerateGameToken` only issues
@@ -628,13 +641,13 @@ fn runCreate(slot: *Slot) void {
         a7: u32,
         a8: u32,
         a9: u32,
-        a10: u32,
+        difficulty: u32,
         a11: u32,
         a12: u32,
         a13: u32,
     ) callconv(.c) void;
     const create: *const Create = @ptrFromInt(image.at(addr.game_create));
-    create(0, @ptrCast(&req_name), 0, 1, @ptrCast(&req_desc), 0, req_flags, 0, 0, 0, 0, 0, 0, 0);
+    create(0, @ptrCast(&req_name), 0, 1, @ptrCast(&req_desc), 0, req_flags, 0, 0, 0, difficultyOf(req_flags), 0, 0, 0);
 
     const singleton: *const u32 = @ptrFromInt(image.at(addr.last_gameid));
     const id = singleton.*;
@@ -1058,6 +1071,16 @@ test "host:port parses into octets and a port" {
     try std.testing.expectEqual(@as(?[4]u8, null), dottedQuad("realm.example"));
     try std.testing.expectEqual(@as(?[4]u8, null), dottedQuad("10.1.2.3.4"));
     try std.testing.expectEqual(@as(?[4]u8, .{ 10, 1, 2, 3 }), dottedQuad("10.1.2.3"));
+}
+
+test "the create gets the difficulty the realm asked for" {
+    try std.testing.expectEqual(@as(u32, 0), difficultyOf(gameFlags(0, true, false, false)));
+    try std.testing.expectEqual(@as(u32, 1), difficultyOf(gameFlags(1, true, false, false)));
+    try std.testing.expectEqual(@as(u32, 2), difficultyOf(gameFlags(2, true, true, true)));
+    // realmd's own Hell create, as it logs it: flags=0x2000.
+    try std.testing.expectEqual(@as(u32, 2), difficultyOf(0x2000));
+    // Nothing above Hell reaches the engine, whatever the bits say.
+    try std.testing.expectEqual(@as(u32, 2), difficultyOf(0x7000));
 }
 
 test "game flags carry difficulty, the client-update gate and expansion" {
