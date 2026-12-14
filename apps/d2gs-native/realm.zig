@@ -777,17 +777,37 @@ fn settleOne(_: void, charname: []const u8, account: []const u8) bool {
     return true;
 }
 
+/// Per cell, realm thread only: when a cell whose seats are held for a save may be tried again,
+/// and how many it held last time, so the log says when that changes rather than on every pass.
+/// A newly filled cell reads zero in both and is settled on the first pass that sees it.
+var close_retry_at_ms: [closed_games.len]i64 = @splat(0);
+var close_held: [closed_games.len]usize = @splat(0);
+
 fn settleClosedGames() void {
-    for (&closed_games) |*c| {
+    settleClosedGamesWith(nowMs(), settleOne);
+}
+
+/// A held seat waits on a store that did not answer, so it is offered again on the save poll's
+/// cadence, not on every 20ms pass of this loop.
+fn settleClosedGamesWith(now: i64, settle: *const fn (void, []const u8, []const u8) bool) void {
+    for (&closed_games, 0..) |*c, i| {
         const id = c.load(.acquire);
         if (id == 0) continue;
-        const r = seats.releaseByGameSettled(id, {}, settleOne);
-        if (r.released > 0 or r.held > 0) {
+        if (now < close_retry_at_ms[i]) continue;
+        const r = seats.releaseByGameSettled(id, {}, settle);
+        if (r.released > 0 or r.held != close_held[i]) {
             note("d2gs-native: CLOSEGAME {d}: released {d} seat(s), {d} held for a save, {d} seated in all\n", .{
                 id, r.released, r.held, seats.seatedCount(),
             });
         }
-        if (r.held == 0) c.store(0, .release);
+        if (r.held == 0) {
+            close_retry_at_ms[i] = 0;
+            close_held[i] = 0;
+            c.store(0, .release);
+        } else {
+            close_retry_at_ms[i] = now + save_poll_ms;
+            close_held[i] = r.held;
+        }
     }
 }
 
@@ -1201,6 +1221,44 @@ test "a refused join cannot replace an active seat or a pending final save" {
     try std.testing.expect(!canPlace(2, "Hero"));
     seats.release("Hero");
     try std.testing.expect(canPlace(2, "Hero"));
+}
+
+test "a seat held for a save is retried on the poll's cadence, not every pass" {
+    seats.resetForTest();
+    defer seats.resetForTest();
+    defer for (&closed_games, 0..) |*c, i| {
+        c.store(0, .release);
+        close_retry_at_ms[i] = 0;
+        close_held[i] = 0;
+    };
+    const Store = struct {
+        var up = false;
+        var tries: usize = 0;
+        fn settle(_: void, charname: []const u8, account: []const u8) bool {
+            _ = .{ charname, account };
+            tries += 1;
+            return up;
+        }
+    };
+    try std.testing.expect(seats.remember(0, 5, "Hero", "alice", ""));
+    seats.seat("Hero");
+    freeCloseCell().?.store(5, .release);
+
+    // The first pass tries at once; the store is down, so the seat is held.
+    settleClosedGamesWith(1000, Store.settle);
+    try std.testing.expectEqual(@as(usize, 1), Store.tries);
+    // A second of 20ms passes: nothing is tried again.
+    var t: i64 = 1000;
+    while (t < 1000 + save_poll_ms) : (t += 20) settleClosedGamesWith(t, Store.settle);
+    try std.testing.expectEqual(@as(usize, 1), Store.tries);
+    try std.testing.expectEqual(@as(?u32, 5), seats.seatedGame("Hero"));
+    // One poll later it is tried again, and once the store answers the cell is freed.
+    Store.up = true;
+    settleClosedGamesWith(1000 + save_poll_ms, Store.settle);
+    try std.testing.expectEqual(@as(usize, 2), Store.tries);
+    try std.testing.expect(seats.seatedGame("Hero") == null);
+    try std.testing.expectEqual(@as(u32, 0), closed_games[0].load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), close_retry_at_ms[0]);
 }
 
 test "a full close queue admits another game once a save settles" {
