@@ -147,9 +147,9 @@ const Phase = enum { waiting, played, released };
 const Slot = struct {
     gameid: u32 = 0,
     join_id: u16 = 0,
-    /// What the realm calls it. Kept because a create naming it is a client that wants in, not a
-    /// new game — see `freeSlotFor`.
-    name: [36]u8 = @splat(0),
+    /// What the realm calls it, as the engine holds it (see `req_name`). Kept because a create
+    /// naming it is a client that wants in, not a new game — see `freeSlotFor`.
+    name: [game_name_len]u8 = @splat(0),
     phase: Phase = .released,
     held_since_ms: i64 = 0,
     last_clients: u32 = 0,
@@ -385,8 +385,20 @@ fn gameFindPlayerByName(name_ptr: [*:0]const u8, out: ?[*]u8) callconv(.c) u32 {
 /// The create is engine work, so it runs on the tick thread; this is the handoff.
 var req_pending = std.atomic.Value(bool).init(false);
 var req_done = std.atomic.Value(bool).init(false);
-var req_name: [36]u8 = undefined;
-var req_desc: [36]u8 = undefined;
+/// The game name, at most fifteen characters and a terminator. The Mac engine's create copies it
+/// unbounded into the game at +0x2a, and when it collides with an existing game the rename path
+/// builds the deduplicated name in a 16-byte stack buffer whose `0xf - strlen` bound wraps for a
+/// name of sixteen or more: the stack protector then takes the whole server down. realmd already
+/// refuses a client's create with a longer name (`validGameName` in apps/realmd/d2cs.zig), so this
+/// only binds a request that did not come through it. Every later use of the name — the admission
+/// check, the slot, the log — reads this same bounded copy, so all of them agree with the engine.
+var req_name: [game_name_len]u8 = undefined;
+const game_name_len = 16;
+/// Argument five of the create is the creating client's name: the Mac engine `SStrCopy`s it,
+/// unbounded, into the client's 16-byte name at +0x0d (0x1a89cc). The description is still its
+/// source, with the last byte kept for the terminator; the realm keeps the full description.
+var req_creator: [creator_name_len]u8 = undefined;
+const creator_name_len = 16;
 var req_flags: u32 = 0;
 var req_result: u32 = p.CREATE_FAILED;
 var req_gameid: u32 = 0;
@@ -456,9 +468,14 @@ pub fn pump() void {
     for (&slots) |*s| {
         if (s.gameid == 0) continue;
         if (s.phase != .released and gameIsAlive(s.gameid)) continue;
-        sendCloseGame(s.join_id);
-        note("d2gs-native: CLOSEGAME gameid={d} ({d} game(s) left)\n", .{ s.join_id, liveGames() - 1 });
+        // A full queue means final saves are still pending. Keep the slot and retry next
+        // tick rather than losing the only notification that can release these seats.
+        const cell = freeCloseCell() orelse continue;
+        const id = s.join_id;
         s.* = .{};
+        cell.store(id, .release);
+        sendCloseGame(id);
+        note("d2gs-native: CLOSEGAME gameid={d} ({d} game(s) left)\n", .{ id, liveGames() });
     }
 }
 
@@ -610,8 +627,20 @@ fn holdOne(s: *Slot) void {
     }
 }
 
+/// The difficulty a game was asked for, from the flags `gameFlags` built: bits 12-14
+/// (`GAMEFLAG_DIFFICULTY_BIT` in D2MOO), the bits realmd reads the client's create request with.
+/// Capped at Hell, as realmd caps it.
+fn difficultyOf(flags: u32) u32 {
+    return @min((flags >> 12) & 7, 2);
+}
+
 /// The 0x67 handler's call, with the packet's fields spelled out. Everything but the name, the
-/// description and the flags is the constant that path passes for a plain expansion game.
+/// creator name, the flags and the difficulty is the constant that path passes for a plain
+/// expansion game.
+///
+/// Argument eleven (index 10) is the difficulty: the Mac engine stores it in the game's difficulty
+/// at 0x1ac57c, and the 0x01 packet's writer reads it from there at 0x1b0553. The flags alone do
+/// not set the difficulty a client is told.
 fn runCreate(slot: *Slot) void {
     req_gameid = 0;
     // The engine files a new game in `gpGameTable[1]`, and `QSERVER_GenerateGameToken` only issues
@@ -622,19 +651,19 @@ fn runCreate(slot: *Slot) void {
         name: [*:0]const u8,
         a2: u32,
         a3: u32,
-        desc: [*:0]const u8,
+        client_name: [*:0]const u8,
         a5: u32,
         flags: u32,
         a7: u32,
         a8: u32,
         a9: u32,
-        a10: u32,
+        difficulty: u32,
         a11: u32,
         a12: u32,
         a13: u32,
     ) callconv(.c) void;
     const create: *const Create = @ptrFromInt(image.at(addr.game_create));
-    create(0, @ptrCast(&req_name), 0, 1, @ptrCast(&req_desc), 0, req_flags, 0, 0, 0, 0, 0, 0, 0);
+    create(0, @ptrCast(&req_name), 0, 1, @ptrCast(&req_creator), 0, req_flags, 0, 0, 0, difficultyOf(req_flags), 0, 0, 0);
 
     const singleton: *const u32 = @ptrFromInt(image.at(addr.last_gameid));
     const id = singleton.*;
@@ -672,11 +701,32 @@ fn runCreate(slot: *Slot) void {
 const save_poll_ms: i64 = 2000;
 var last_poll_ms: i64 = 0;
 
+/// What happened to the save the engine has on disk for one character.
+const Upload = enum {
+    /// Nothing to send: no file yet, or the same bytes the store already took.
+    nothing,
+    stored,
+    /// The store has a newer copy; ours was refused, which is the correct end for it.
+    stale,
+    /// The store did not answer. The bytes are still on disk and will be offered again.
+    deferred,
+
+    /// Whether the character's last save is somewhere it can no longer be lost, which is what a
+    /// seat release has to wait for.
+    fn safe(self: Upload) bool {
+        return self != .deferred;
+    }
+};
+
 fn uploadOne(_: void, charname: []const u8, account: []const u8) void {
+    _ = upload(charname, account);
+}
+
+fn upload(charname: []const u8, account: []const u8) Upload {
     var buf: [chardb.max_save]u8 = undefined;
     const n = chardb.readEngineSave(charname, &buf);
-    if (n == 0) return; // no save written yet, or one too big to be real
-    if (!dedupe.shouldUpload(charname, buf[0..n])) return;
+    if (n == 0) return .nothing; // no save written yet, or one too big to be real
+    if (!dedupe.shouldUpload(charname, buf[0..n])) return .nothing;
     // Fenced against the version this character was loaded at: the store takes these bytes only if
     // nothing has written the character since. The engine's file on disk is a snapshot of THIS
     // server's session, and without the fence a stale one could land on a newer save made
@@ -685,19 +735,79 @@ fn uploadOne(_: void, charname: []const u8, account: []const u8) void {
         .stored => |ver| {
             seats.setVersion(charname, ver);
             note("d2gs-native: saved {s}/{s} ({d} bytes, v{d})\n", .{ account, charname, n, ver });
+            return .stored;
         },
         .stale => |cur| {
             // The store moved on: another server, an admin, an import. Our file is the OLD copy.
             // Refusing is correct, and it is recorded as uploaded so we stop offering it — the
             // next save the engine writes will be built from live state, not from this file.
             note("d2gs-native: save REFUSED as stale for {s}/{s} — store at v{d}, ours v{d}\n", .{ account, charname, cur, seats.version(charname) });
+            return .stale;
         },
         .unavailable => {
             // The bytes stay on disk and `savededupe` is told to forget them, so the next poll
             // tries again — a store that blinks costs a delay, not a character.
             note("d2gs-native: save DEFERRED for {s}/{s} — the store did not answer, will retry\n", .{ account, charname });
             dedupe.forget(charname);
+            return .deferred;
         },
+    }
+}
+
+/// Games the tick thread has closed whose seats the realm thread still has to release. The tick
+/// thread only records the id; the release itself runs here, on the thread that also runs
+/// `remember`/`seat`, so a rejoin can never move a seat to another game halfway through a release.
+/// Zero is a free cell. Sized for every game slot closing at once, twice over, and a cell is only
+/// reused once its game is fully settled.
+var closed_games: [max_games * 2]std.atomic.Value(u32) = @splat(std.atomic.Value(u32).init(0));
+
+/// Only the tick thread fills cells. The realm thread only clears them.
+fn freeCloseCell() ?*std.atomic.Value(u32) {
+    for (&closed_games) |*c| {
+        if (c.load(.acquire) == 0) return c;
+    }
+    return null;
+}
+
+/// Upload the final save before the entry can be recycled for somebody else.
+fn settleOne(_: void, charname: []const u8, account: []const u8) bool {
+    if (!upload(charname, account).safe()) return false;
+    // No client is coming for a save still parked for this character: the game is gone.
+    chardb.drop(charname);
+    return true;
+}
+
+/// Per cell, realm thread only: when a cell whose seats are held for a save may be tried again,
+/// and how many it held last time, so the log says when that changes rather than on every pass.
+/// A newly filled cell reads zero in both and is settled on the first pass that sees it.
+var close_retry_at_ms: [closed_games.len]i64 = @splat(0);
+var close_held: [closed_games.len]usize = @splat(0);
+
+fn settleClosedGames() void {
+    settleClosedGamesWith(nowMs(), settleOne);
+}
+
+/// A held seat waits on a store that did not answer, so it is offered again on the save poll's
+/// cadence, not on every 20ms pass of this loop.
+fn settleClosedGamesWith(now: i64, settle: *const fn (void, []const u8, []const u8) bool) void {
+    for (&closed_games, 0..) |*c, i| {
+        const id = c.load(.acquire);
+        if (id == 0) continue;
+        if (now < close_retry_at_ms[i]) continue;
+        const r = seats.releaseByGameSettled(id, {}, settle);
+        if (r.released > 0 or r.held != close_held[i]) {
+            note("d2gs-native: CLOSEGAME {d}: released {d} seat(s), {d} held for a save, {d} seated in all\n", .{
+                id, r.released, r.held, seats.seatedCount(),
+            });
+        }
+        if (r.held == 0) {
+            close_retry_at_ms[i] = 0;
+            close_held[i] = 0;
+            c.store(0, .release);
+        } else {
+            close_retry_at_ms[i] = now + save_poll_ms;
+            close_held[i] = r.held;
+        }
     }
 }
 
@@ -741,6 +851,8 @@ fn thread() void {
                 gsid, public_ip[0], public_ip[1], public_ip[2], public_ip[3], public_port, game_cap,
             });
         }
+        // A rejoin must not clear the previous session's file before it has been uploaded.
+        settleClosedGames();
         var drained: usize = 0;
         while (drained < 8) : (drained += 1) {
             var buf: [1024]u8 = undefined;
@@ -802,9 +914,12 @@ fn onCreateGame(seq: u32, body: []const u8) void {
     var gid: u32 = 0;
     if (body.len >= 4) {
         var off: usize = 4;
-        copyz(&req_name, readCStr(body, &off));
+        const asked = readCStr(body, &off);
+        copyz(&req_name, asked);
+        if (asked.len >= game_name_len) note("d2gs-native: game name \"{s}\" cut to \"{s}\"\n", .{ asked, cstr(&req_name) });
         _ = readCStr(body, &off); // password: the realm already matched it
-        copyz(&req_desc, readCStr(body, &off));
+        // The description, as the creating client's name: see `req_creator`.
+        copyz(&req_creator, readCStr(body, &off));
         req_flags = gameFlags(body[2], body[1] != 0, body[3] != 0, body[0] != 0);
 
         req_done.store(false, .release);
@@ -833,6 +948,12 @@ fn onCreateGame(seq: u32, body: []const u8) void {
     });
 }
 
+fn canPlace(gid: u32, charname: []const u8) bool {
+    if (gid > std.math.maxInt(u16) or slotByJoinId(@intCast(gid)) == null) return false;
+    const previous = seats.seatedGame(charname) orelse return true;
+    return slotByJoinId(@truncate(previous)) != null;
+}
+
 /// JOINGAMEREQ: gameid, token, charname\0, account\0, guild\0. It arrives before the client does,
 /// and it is the only place this server is ever told which account a character belongs to — the
 /// GAMELOGON that follows carries the name alone. That is what makes it the moment to fetch the
@@ -845,7 +966,9 @@ fn onJoinGame(seq: u32, body: []const u8) void {
     const account = readCStr(body, &off);
 
     var seated = false;
-    if (charname.len > 0 and account.len > 0) {
+    // Reject an unknown game before remember() can overwrite an existing seat's game
+    // and version. If the previous game has closed, its seat is still waiting for a save.
+    if (charname.len > 0 and account.len > 0 and canPlace(gid, charname)) {
         // Remember WHICH ACCOUNT owns this character before fetching anything. Every save this
         // server later writes is keyed by it, and this packet is the only place it is ever
         // stated — the GAMELOGON that follows carries the name alone.
@@ -885,6 +1008,8 @@ fn onJoinGame(seq: u32, body: []const u8) void {
     r.h.seqno = seq; // the reply is keyed by the request's seq, not by ours
     r.result = if (slotByJoinId(@truncate(gid)) != null and seated) 0 else 1;
     r.gameid = gid;
+    // If the game closed during the fetch, its close is queued. The realm thread
+    // will drop the unclaimed save and release the seat on its next pass.
     _ = store.putReply(seq, std.mem.asBytes(&r), reply_ttl_s);
 }
 
@@ -1045,6 +1170,105 @@ fn note(comptime fmt: []const u8, args: anytype) void {
     _ = std.c.write(2, s.ptr, s.len);
 }
 
+test "a game name reaches the engine as fifteen characters at most, and the slot agrees" {
+    defer slots = @splat(.{});
+    var name: [game_name_len]u8 = undefined;
+    copyz(&name, "a name far longer than fifteen");
+    try std.testing.expectEqualStrings("a name far long", cstr(&name));
+    try std.testing.expectEqual(@as(u8, 0), name[game_name_len - 1]);
+    // The slot keeps the engine's copy, so a second create for the same long name is the race
+    // with its partner, recognised against the bounded name both of them were cut to.
+    slots[0] = .{ .gameid = 7, .join_id = 1, .name = name };
+    var again: [game_name_len]u8 = undefined;
+    copyz(&again, "a name far longer than fifteen");
+    try std.testing.expect(admit(cstr(&again)) == .refuse);
+}
+
+test "the create call's client name never outgrows the engine's 16-byte field" {
+    var name: [creator_name_len]u8 = undefined;
+    // The last byte must always be a terminator.
+    copyz(&name, "sixteen chars ok");
+    try std.testing.expectEqualStrings("sixteen chars o", cstr(&name));
+    try std.testing.expectEqual(@as(u8, 0), name[creator_name_len - 1]);
+    // A longer value uses the same limit.
+    copyz(&name, "a description of 35 characters, max");
+    try std.testing.expectEqualStrings("a description o", cstr(&name));
+    try std.testing.expectEqual(@as(u8, 0), name[creator_name_len - 1]);
+    // Values of up to fifteen bytes pass unchanged.
+    copyz(&name, "fifteen chars..");
+    try std.testing.expectEqualStrings("fifteen chars..", cstr(&name));
+    copyz(&name, "");
+    try std.testing.expectEqualStrings("", cstr(&name));
+}
+
+test {
+    _ = chardb;
+}
+
+test "a refused join cannot replace an active seat or a pending final save" {
+    seats.resetForTest();
+    defer seats.resetForTest();
+    defer slots = @splat(.{});
+    slots[0] = .{ .gameid = 100, .join_id = 1 };
+    slots[1] = .{ .gameid = 200, .join_id = 2 };
+    try std.testing.expect(!canPlace(3, "New"));
+    try std.testing.expect(canPlace(1, "Hero"));
+    try std.testing.expect(seats.remember(0, 1, "Hero", "account", ""));
+    seats.seat("Hero");
+    try std.testing.expect(!canPlace(3, "Hero"));
+    try std.testing.expect(canPlace(2, "Hero"));
+    slots[0] = .{};
+    try std.testing.expect(!canPlace(2, "Hero"));
+    seats.release("Hero");
+    try std.testing.expect(canPlace(2, "Hero"));
+}
+
+test "a seat held for a save is retried on the poll's cadence, not every pass" {
+    seats.resetForTest();
+    defer seats.resetForTest();
+    defer for (&closed_games, 0..) |*c, i| {
+        c.store(0, .release);
+        close_retry_at_ms[i] = 0;
+        close_held[i] = 0;
+    };
+    const Store = struct {
+        var up = false;
+        var tries: usize = 0;
+        fn settle(_: void, charname: []const u8, account: []const u8) bool {
+            _ = .{ charname, account };
+            tries += 1;
+            return up;
+        }
+    };
+    try std.testing.expect(seats.remember(0, 5, "Hero", "alice", ""));
+    seats.seat("Hero");
+    freeCloseCell().?.store(5, .release);
+
+    // The first pass tries at once; the store is down, so the seat is held.
+    settleClosedGamesWith(1000, Store.settle);
+    try std.testing.expectEqual(@as(usize, 1), Store.tries);
+    // A second of 20ms passes: nothing is tried again.
+    var t: i64 = 1000;
+    while (t < 1000 + save_poll_ms) : (t += 20) settleClosedGamesWith(t, Store.settle);
+    try std.testing.expectEqual(@as(usize, 1), Store.tries);
+    try std.testing.expectEqual(@as(?u32, 5), seats.seatedGame("Hero"));
+    // One poll later it is tried again, and once the store answers the cell is freed.
+    Store.up = true;
+    settleClosedGamesWith(1000 + save_poll_ms, Store.settle);
+    try std.testing.expectEqual(@as(usize, 2), Store.tries);
+    try std.testing.expect(seats.seatedGame("Hero") == null);
+    try std.testing.expectEqual(@as(u32, 0), closed_games[0].load(.acquire));
+    try std.testing.expectEqual(@as(i64, 0), close_retry_at_ms[0]);
+}
+
+test "a full close queue admits another game once a save settles" {
+    defer for (&closed_games) |*c| c.store(0, .release);
+    for (0..closed_games.len) |i| freeCloseCell().?.store(@intCast(i + 1), .release);
+    try std.testing.expect(freeCloseCell() == null);
+    closed_games[0].store(0, .release);
+    try std.testing.expect(freeCloseCell().? == &closed_games[0]);
+}
+
 test "host:port parses into octets and a port" {
     var ip: [4]u8 = undefined;
     var port: u16 = 0;
@@ -1058,6 +1282,16 @@ test "host:port parses into octets and a port" {
     try std.testing.expectEqual(@as(?[4]u8, null), dottedQuad("realm.example"));
     try std.testing.expectEqual(@as(?[4]u8, null), dottedQuad("10.1.2.3.4"));
     try std.testing.expectEqual(@as(?[4]u8, .{ 10, 1, 2, 3 }), dottedQuad("10.1.2.3"));
+}
+
+test "the create gets the difficulty the realm asked for" {
+    try std.testing.expectEqual(@as(u32, 0), difficultyOf(gameFlags(0, true, false, false)));
+    try std.testing.expectEqual(@as(u32, 1), difficultyOf(gameFlags(1, true, false, false)));
+    try std.testing.expectEqual(@as(u32, 2), difficultyOf(gameFlags(2, true, true, true)));
+    // realmd's own Hell create, as it logs it: flags=0x2000.
+    try std.testing.expectEqual(@as(u32, 2), difficultyOf(0x2000));
+    // Nothing above Hell reaches the engine, whatever the bits say.
+    try std.testing.expectEqual(@as(u32, 2), difficultyOf(0x7000));
 }
 
 test "game flags carry difficulty, the client-update gate and expansion" {
