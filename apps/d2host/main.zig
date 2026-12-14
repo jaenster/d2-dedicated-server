@@ -238,7 +238,7 @@ fn Binding(comptime version: d2version.Version) type {
     // body serve 1.10f's five-argument fpFindPlayerToken and 1.09d's three.
     comptime {
         assertReads(version, .fpFindPlayerToken, 2, "findPlayerToken reads game_id and account");
-        if (cb.dispatches(spec.stack_args, .fpEnterGame))
+        if (spec.reportsPresence() and cb.dispatches(spec.stack_args, .fpEnterGame))
             assertReads(version, .fpEnterGame, 2, "enterGame reads class and level");
         if (spec.leave_game_names)
             assertReads(version, .fpLeaveGame, 11, "leaveGame reads the name (6th) and account (11th)");
@@ -436,7 +436,9 @@ fn Binding(comptime version: d2version.Version) type {
         }
 
         fn enterGameSlot() ?*const anyopaque {
-            if (comptime !cb.dispatches(spec.stack_args, .fpEnterGame)) return stubFor(.fpEnterGame, "pfEnterGame");
+            // An enter the realm hears about but never the matching leave is a ghost: see
+            // `Spec.reportsPresence`.
+            if (comptime !spec.reportsPresence() or !cb.dispatches(spec.stack_args, .fpEnterGame)) return stubFor(.fpEnterGame, "pfEnterGame");
             return @ptrCast(&fastcall.Callback2(cb.stackArgs(spec.stack_args, .fpEnterGame), enterGame).shim);
         }
 

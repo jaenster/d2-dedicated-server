@@ -147,6 +147,15 @@ pub const Spec = struct {
     /// pushes 18 in an order nobody has mapped. Off, a host does not report the leave from the
     /// engine and the game's close frees the seat instead.
     leave_game_names: bool = false,
+
+    /// Whether a host reports who is in its games (ENTER, then PRESENT on a timer) at all. Only
+    /// where it can also report the LEAVE: the realm takes ENTER and PRESENT as the character's
+    /// seat in that game and renews its lock on every PRESENT, so a departure that is never
+    /// reported keeps the character locked out of every other game — and counted in this one —
+    /// until the game closes. Without a leave, saying nothing is the honest roster.
+    pub fn reportsPresence(s: Spec) bool {
+        return s.leave_game_names;
+    }
 };
 
 const classic_modules = [_][:0]const u8{ "Storm.dll", "Fog.dll", "D2Lang.dll", "D2CMP.dll", "D2Common.dll", "D2Net.dll", "D2Game.dll" };
@@ -283,6 +292,11 @@ pub fn spec(comptime v: Version) Spec {
             .callback_tail = true,
         },
     };
+}
+
+test "only a build that can report a leave reports who entered" {
+    inline for (.{ Version.v107, Version.v108, Version.v109d }) |v| try std.testing.expect(spec(v).reportsPresence());
+    inline for (.{ Version.v106b, Version.v109b, Version.v110f, Version.v113c }) |v| try std.testing.expect(!spec(v).reportsPresence());
 }
 
 test "version spelling round-trips both ways" {
