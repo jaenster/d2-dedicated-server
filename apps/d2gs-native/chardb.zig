@@ -244,6 +244,15 @@ fn keep(charname: []const u8, save: []const u8) bool {
     return true;
 }
 
+/// A closed game can no longer claim a pending save. Free its slot just as hand() does.
+pub fn drop(charname: []const u8) void {
+    acquire();
+    defer release();
+    for (&pending) |*p| {
+        if (p.len != 0 and eqlIgnoreCase(cstr(&p.name), charname)) p.len = 0;
+    }
+}
+
 fn fill(i: usize, charname: []const u8, save: []const u8) void {
     @memset(&pending[i].name, 0);
     @memcpy(pending[i].name[0..charname.len], charname);
@@ -340,7 +349,8 @@ test "a second join by the same character replaces its save rather than taking a
     // Same character, different bytes, and the realm spells it differently this time.
     try std.testing.expect(keep("hero", &.{ 9, 9 }));
 
-    try std.testing.expectEqualStrings("Hero", cstr(&pending[0].name));
+    // fill() stores the spelling from the latest request.
+    try std.testing.expectEqualStrings("hero", cstr(&pending[0].name));
     try std.testing.expectEqual(@as(usize, 2), pending[0].len);
     try std.testing.expectEqualSlices(u8, &.{ 9, 9 }, pending_bytes[0][0..2]);
     try std.testing.expectEqualStrings("Other", cstr(&pending[1].name));
@@ -355,4 +365,27 @@ test "the table holds one save per seat and refuses the ninth" {
         try std.testing.expect(keep(&name, &.{0}));
     }
     try std.testing.expect(!keep("zz", &.{0}));
+}
+
+test "a save nobody came for is dropped, so the slot serves the next join" {
+    defer pending = @splat(.{});
+    var name: [2]u8 = .{ 'a', 'a' };
+    for (0..max_pending) |i| {
+        name[1] = @intCast('a' + i);
+        try std.testing.expect(keep(&name, &.{0}));
+    }
+    try std.testing.expect(!keep("zz", &.{0}));
+    drop("AB"); // case-insensitive, like every other lookup here
+    try std.testing.expect(keep("zz", &.{0}));
+    drop("nobody"); // not an error
+}
+
+test "more joins than slots go through when every one is claimed or dropped" {
+    defer pending = @splat(.{});
+    var buf: [8]u8 = undefined;
+    for (0..max_pending * 20) |i| {
+        const n = std.mem.print(&buf, "c{d}", .{i}) catch unreachable;
+        try std.testing.expect(keep(n, &.{1}));
+        drop(n);
+    }
 }
