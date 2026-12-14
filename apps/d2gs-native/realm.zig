@@ -147,9 +147,9 @@ const Phase = enum { waiting, played, released };
 const Slot = struct {
     gameid: u32 = 0,
     join_id: u16 = 0,
-    /// What the realm calls it. Kept because a create naming it is a client that wants in, not a
-    /// new game — see `freeSlotFor`.
-    name: [36]u8 = @splat(0),
+    /// What the realm calls it, as the engine holds it (see `req_name`). Kept because a create
+    /// naming it is a client that wants in, not a new game — see `freeSlotFor`.
+    name: [game_name_len]u8 = @splat(0),
     phase: Phase = .released,
     held_since_ms: i64 = 0,
     last_clients: u32 = 0,
@@ -385,12 +385,18 @@ fn gameFindPlayerByName(name_ptr: [*:0]const u8, out: ?[*]u8) callconv(.c) u32 {
 /// The create is engine work, so it runs on the tick thread; this is the handoff.
 var req_pending = std.atomic.Value(bool).init(false);
 var req_done = std.atomic.Value(bool).init(false);
-var req_name: [36]u8 = undefined;
-/// GAME_SendGameInit takes a client name here (D2MOO, Game.cpp). Keep using the
-/// description as its source, but reserve the last byte of D2ClientStrc.szName
-/// for the terminator. The realm keeps the full game description.
-/// The 16 bytes are inferred from D2MOO, a Windows reconstruction; the destination
-/// of argument five in the Mac engine's create path would confirm the size.
+/// The game name, at most fifteen characters and a terminator. The Mac engine's create copies it
+/// unbounded into the game at +0x2a, and when it collides with an existing game the rename path
+/// builds the deduplicated name in a 16-byte stack buffer whose `0xf - strlen` bound wraps for a
+/// name of sixteen or more: the stack protector then takes the whole server down. realmd already
+/// refuses a client's create with a longer name (`validGameName` in apps/realmd/d2cs.zig), so this
+/// only binds a request that did not come through it. Every later use of the name — the admission
+/// check, the slot, the log — reads this same bounded copy, so all of them agree with the engine.
+var req_name: [game_name_len]u8 = undefined;
+const game_name_len = 16;
+/// Argument five of the create is the creating client's name: the Mac engine `SStrCopy`s it,
+/// unbounded, into the client's 16-byte name at +0x0d (0x1a89cc). The description is still its
+/// source, with the last byte kept for the terminator; the realm keeps the full description.
 var req_creator: [creator_name_len]u8 = undefined;
 const creator_name_len = 16;
 var req_flags: u32 = 0;
@@ -632,10 +638,9 @@ fn difficultyOf(flags: u32) u32 {
 /// creator name, the flags and the difficulty is the constant that path passes for a plain
 /// expansion game.
 ///
-/// D2MOO's GAME_SendGameInit assigns argument eleven (nDifficulty) directly to the
-/// game. The flags alone do not set the difficulty reported in the 0x01 packet.
-/// Inferred from that Windows reconstruction; a trace of argument eleven and the 0x01
-/// difficulty byte on the Mac engine would confirm it.
+/// Argument eleven (index 10) is the difficulty: the Mac engine stores it in the game's difficulty
+/// at 0x1ac57c, and the 0x01 packet's writer reads it from there at 0x1b0553. The flags alone do
+/// not set the difficulty a client is told.
 fn runCreate(slot: *Slot) void {
     req_gameid = 0;
     // The engine files a new game in `gpGameTable[1]`, and `QSERVER_GenerateGameToken` only issues
@@ -889,7 +894,9 @@ fn onCreateGame(seq: u32, body: []const u8) void {
     var gid: u32 = 0;
     if (body.len >= 4) {
         var off: usize = 4;
-        copyz(&req_name, readCStr(body, &off));
+        const asked = readCStr(body, &off);
+        copyz(&req_name, asked);
+        if (asked.len >= game_name_len) note("d2gs-native: game name \"{s}\" cut to \"{s}\"\n", .{ asked, cstr(&req_name) });
         _ = readCStr(body, &off); // password: the realm already matched it
         // The description, as the creating client's name: see `req_creator`.
         copyz(&req_creator, readCStr(body, &off));
@@ -1141,6 +1148,20 @@ fn note(comptime fmt: []const u8, args: anytype) void {
     var buf: [256]u8 = undefined;
     const s = std.mem.print(&buf, fmt, args) catch return;
     _ = std.c.write(2, s.ptr, s.len);
+}
+
+test "a game name reaches the engine as fifteen characters at most, and the slot agrees" {
+    defer slots = @splat(.{});
+    var name: [game_name_len]u8 = undefined;
+    copyz(&name, "a name far longer than fifteen");
+    try std.testing.expectEqualStrings("a name far long", cstr(&name));
+    try std.testing.expectEqual(@as(u8, 0), name[game_name_len - 1]);
+    // The slot keeps the engine's copy, so a second create for the same long name is the race
+    // with its partner, recognised against the bounded name both of them were cut to.
+    slots[0] = .{ .gameid = 7, .join_id = 1, .name = name };
+    var again: [game_name_len]u8 = undefined;
+    copyz(&again, "a name far longer than fifteen");
+    try std.testing.expect(admit(cstr(&again)) == .refuse);
 }
 
 test "the create call's client name never outgrows the engine's 16-byte field" {
