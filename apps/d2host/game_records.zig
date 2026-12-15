@@ -21,13 +21,16 @@ const std = @import("std");
 /// The vtable is not told the size — it arrives as `(slot, 0, 0)`, because in Blizzard's host this
 /// is a template that knows its element type — so this is deliberately generous rather than
 /// measured. Pinning the true size is worth doing; guessing it small is not.
-pub const GameRecord = extern struct { bytes: [0x8000]u8 align(16) = @splat(0) };
+pub const GameRecord = extern struct { bytes: [0x8000 + 0x10]u8 align(16) = @splat(0) };
 
-/// Byte offset within a record of the chain link this host maintains. The engine writes
-/// `record[0]` (the game id) and `record[1]` and `record[0x14]` itself, so the link has to live
-/// clear of those — and it can, because the *engine reads the offset out of the slot* rather than
-/// assuming one.
-pub const record_link_offset = 0x20;
+/// Byte offset within a record of the chain link this host maintains. The record is the engine's
+/// game object, so the link must sit outside everything the engine writes — and it can, because the
+/// *engine reads the offset out of the slot* rather than assuming one. It used to be 0x20, but game
+/// creation writes `[game+0x24] = 1` (1.08 D2Game @0x6fc65950), which is exactly the next-pointer:
+/// the first lookup that walked past such a record followed "1" and crashed. Every game creation
+/// looks up the key -1, whose bucket is 511, so the server died creating game 511 (12.–14.12.2026).
+/// Now the link lives in 16 bytes appended past the 0x8000 the game object is given.
+pub const record_link_offset = 0x8000;
 
 pub fn Pool(comptime n: usize) type {
     return struct {
@@ -96,7 +99,7 @@ pub fn Pool(comptime n: usize) type {
             return std.mem.count(bool, &self.in_use, &.{true});
         }
 
-        /// `align(4)`: the engine is 32-bit and the link sits at +0x24; a 64-bit test host needs telling.
+        /// `align(4)`: the engine is 32-bit and the link sits at +0x8004; a 64-bit test host needs telling.
         fn linkOf(rec: *GameRecord) *align(4) usize {
             return @ptrFromInt(@intFromPtr(rec) + record_link_offset + 4);
         }
@@ -164,4 +167,22 @@ test "an address that is not a live record changes nothing" {
     try std.testing.expect(pool.release(@intFromPtr(a)));
     try std.testing.expect(!pool.release(@intFromPtr(a))); // twice
     try std.testing.expectEqual(@as(usize, 0), pool.used());
+}
+
+test "the engine writing its game fields does not touch the chain link" {
+    const P = Pool(4);
+    const pool = try std.testing.allocator.create(P);
+    defer std.testing.allocator.destroy(pool);
+    pool.* = .{};
+    var bucket: [3]usize = .{ 0, 0, 0 };
+    const slot = @intFromPtr(&bucket);
+    const a = pool.alloc(slot).?;
+    const b = pool.alloc(slot).?; // chain: b -> a
+    // What game creation does to its own object (1.08 D2Game @0x6fc65950 and around).
+    for ([_]*GameRecord{ a, b }) |r| {
+        std.mem.writeInt(u32, r.bytes[0x24..0x28], 1, .little);
+        std.mem.writeInt(u32, r.bytes[0x1c..0x20], 1, .little);
+    }
+    try std.testing.expectEqual(@intFromPtr(a), P.linkOf(b).*);
+    try std.testing.expectEqual(@as(usize, 0), P.linkOf(a).*);
 }
