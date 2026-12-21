@@ -1849,7 +1849,10 @@ fn onQueryAdURL(c: *Conn, tag: []const u8) void {
 // SID_CHANGEPASSWORD (0x31): { u32 clientToken, u32 serverToken, u8[20] oldProof
 // (OLS double-hash of the OLD password, exactly as LOGONRESPONSE2), u8[20] newHash
 // (single xSHA-1 of the NEW password), STRING username }. Verify the old proof
-// against the stored hash, then store the new hash. Reply u32 status (0=success).
+// against the stored hash, then store the new hash. Reply u32 status, 1 = changed and 0 =
+// refused: the opposite of LOGONRESPONSE2. The 1.14d client fails the change on anything but 1
+// (D2Launch EnterEmailMessagePumper @0x43c367 `cmp [ebp+8],1`), and its 0x31 handler
+// (Bnclient IncomingChangePassword @0x520c80) routes a 0 to the "wrong password" state.
 fn onChangePassword(c: *Conn, tag: []const u8, body: []const u8) void {
     var r = proto.Reader.init(body);
     const client_token = r.getU32();
@@ -1880,9 +1883,13 @@ fn onChangePassword(c: *Conn, tag: []const u8, body: []const u8) void {
 
     var buf: [16]u8 = undefined;
     var w = startPacket(&buf, SID_CHANGEPASSWORD);
-    w.putU32(if (ok) 0 else 1); // 0 = success
+    w.putU32(changePasswordStatus(ok));
     finish(c, &w);
     log.line(tag, "changepassword '{s}' -> {s}", .{ user, if (ok) "ok" else "denied" });
+}
+
+fn changePasswordStatus(ok: bool) u32 {
+    return if (ok) 1 else 0;
 }
 
 // SID_SETEMAIL (0x59): { STRING email }. The client registers an email for its
@@ -2136,4 +2143,9 @@ test "only the client's four profile fields are keys" {
     try std.testing.expect(profileKey("") == null);
     var b: [8]u8 = undefined;
     try std.testing.expectEqualStrings("jaenster", lowerName(&b, "JaEnsTer"));
+}
+
+test "SID_CHANGEPASSWORD answers 1 for changed and 0 for refused, as the client reads it" {
+    try std.testing.expectEqual(@as(u32, 1), changePasswordStatus(true));
+    try std.testing.expectEqual(@as(u32, 0), changePasswordStatus(false));
 }

@@ -30,6 +30,7 @@ const SID_CHATEVENT = 0x0F;
 const SID_CHATCOMMAND = 0x0E;
 const SID_LOGONRESPONSE2 = 0x3A;
 const SID_CREATEACCOUNT2 = 0x3D;
+const SID_CHANGEPASSWORD = 0x31;
 const SID_LOGONREALMEX = 0x3E;
 const SID_LEAVECHAT = 0x10;
 const SID_GETFILETIME = 0x33;
@@ -345,6 +346,27 @@ pub const RealmClient = struct {
         const result = net.rdU32(r.body, 0);
         if (result == 0) self.account = acct;
         return result;
+    }
+
+    /// SID_CHANGEPASSWORD as the client sends it: the OLS proof of the OLD password against this
+    /// connection's server token, xsha1 of the NEW one, then the name. Returns the reply's u32
+    /// (the client reads 1 as changed, anything else as refused).
+    pub fn changePassword(self: *RealmClient, acct: []const u8, old: []const u8, new: []const u8) !u32 {
+        const fd = self.bnet.?;
+        const proof = xsha1.doubleHash(CLIENT_TOKEN, self.server_token, xsha1.passwordHash(old));
+        const new_hash = xsha1.passwordHash(new);
+        var body: [128]u8 = undefined;
+        var w = net.Writer.init(&body);
+        w.u32v(CLIENT_TOKEN);
+        w.u32v(self.server_token);
+        w.bytes(&proof);
+        w.bytes(&new_hash);
+        w.cstr(acct);
+        try bncsSend(fd, SID_CHANGEPASSWORD, w.slice());
+        const r = try bncsRecv(fd, &self.rxbuf);
+        if (r.id != SID_CHANGEPASSWORD) return error.ChangePasswordBadId;
+        if (r.body.len != 4) return error.ChangePasswordBadLength;
+        return net.rdU32(r.body, 0);
     }
 
     /// Like loginPwResult, but also hands back the reason string an "account closed" (6) carries,
