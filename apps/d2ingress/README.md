@@ -45,6 +45,13 @@ all state in a single value on `main()`'s stack. Even the redis lookup is non-bl
 pipelined on a persistent connection in the same poll set, so one connection waiting on its
 route never stalls the others. Idle it sits in `poll(-1)` at 0% CPU.
 
+Nothing holds an fd without a clock. A connection has 15 s from accept to a spliced session
+(GAMELOGON, route lookup, GS dial); once either side of a session hangs up, the other gets 5 s to
+finish before both fds close. A session where neither side has hung up has no deadline - TCP
+keepalive (60 s idle, 6 probes 10 s apart) finds the dead ones. At startup the soft fd limit is
+raised to what a full table needs, as far as the hard limit allows, and the table is capped to
+what the limit holds, so a flood meets "table full" rather than EMFILE.
+
 Measured cost is ~0.6 ms of CPU per connection and ~1 MiB resident; see
 [`docs/PERFORMANCE.md`](../../docs/PERFORMANCE.md).
 
