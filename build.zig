@@ -199,6 +199,8 @@ pub fn build(b: *std.Build) void {
     d2host.root_module.addImport("gs_health", gs_health);
     d2host.root_module.addImport("d2engine", d2engine);
     d2host.root_module.addImport("realm_proto", realm_proto);
+    // Only for `config.isOn`, so its switches read `=0`/`false`/`no` the way the realm's do.
+    d2host.root_module.addImport("realm_infra", realm_infra);
     b.installArtifact(d2host);
     b.step("d2host", "Build the pre-1.14 DLL host (x86-windows exe)")
         .dependOn(&b.addInstallArtifact(d2host, .{}).step);

@@ -103,7 +103,6 @@ fn lastErrno() c_int {
 const EAGAIN: c_int = @backingInt(posix.E.AGAIN);
 const EINPROGRESS: c_int = @backingInt(posix.E.INPROGRESS);
 
-extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 // REALMD_INGRESS_TRACE=1 → hexdump every spliced chunk both directions (debug; verbose).
 var trace: bool = false;
 
@@ -925,7 +924,7 @@ test "parseReply: returns null until a full reply has arrived" {
 pub fn main() !void {
     const cfg = config.fromEnv();
     log.json = cfg.log_json;
-    trace = getenv("REALMD_INGRESS_TRACE") != null;
+    trace = infra.config.envFlag("REALMD_INGRESS_TRACE");
     if (trace) log.line("d2ingress", "REALMD_INGRESS_TRACE on — hexdumping spliced traffic", .{});
 
     // Resolve the redis host once (blocking, startup only). cfg.redis_addr is "host:port".

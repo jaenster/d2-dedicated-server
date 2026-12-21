@@ -106,7 +106,8 @@ pub const Config = struct {
 
     /// Legacy/test auth: unknown accounts auto-register password-less and passwords are
     /// verified (REALMD_PERMISSIVE_AUTH). Default false = strict (reject unknown accounts,
-    /// no auto-register). The e2e harness sets it; real deployments leave it off.
+    /// no auto-register, and an account without a password cannot log on). `0`/`false`/`no`
+    /// mean off, like every switch (`isOn`). The e2e harness sets it; real deployments leave it off.
     permissive_auth: bool = false,
 
     /// When set (e.g. "X-Forwarded-User"), realmd trusts this request header as an
@@ -126,6 +127,51 @@ pub const Config = struct {
 fn env(name: [*:0]const u8) ?[]const u8 {
     const v = getenv(name) orelse return null;
     return std.mem.span(v);
+}
+
+/// Whether a switch's value means on: present and not one of the words that mean "off" (`0`,
+/// `false`, `no`, any case, or empty). Every boolean switch in the realm reads through this, so
+/// `=0` turns one off everywhere. Reading presence alone once left an operator who wrote
+/// `REALMD_PERMISSIVE_AUTH=0` with a realm that let anybody into a fresh account.
+pub fn isOn(value: ?[]const u8) bool {
+    const v = value orelse return false;
+    return !(std.ascii.eqlIgnoreCase(v, "0") or std.ascii.eqlIgnoreCase(v, "false") or
+        std.ascii.eqlIgnoreCase(v, "no") or v.len == 0);
+}
+
+/// A boolean switch from the environment, read with `isOn`.
+pub fn envFlag(name: [*:0]const u8) bool {
+    return isOn(env(name));
+}
+
+test "isOn: unset and the off words are off, anything else is on" {
+    try std.testing.expect(!isOn(null));
+    for ([_][]const u8{ "", "0", "false", "FALSE", "False", "no", "NO" }) |v|
+        try std.testing.expect(!isOn(v));
+    for ([_][]const u8{ "1", "true", "TRUE", "yes", "on" }) |v|
+        try std.testing.expect(isOn(v));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "fromEnv: REALMD_PERMISSIVE_AUTH=0 is strict, not set-means-on" {
+    const name = "REALMD_PERMISSIVE_AUTH";
+    defer _ = unsetenv(name);
+    _ = unsetenv(name);
+    try std.testing.expect(!fromEnv().permissive_auth);
+    for ([_][*:0]const u8{ "", "0", "false", "FALSE", "no" }) |v| {
+        _ = setenv(name, v, 1);
+        try std.testing.expect(!fromEnv().permissive_auth);
+    }
+    for ([_][*:0]const u8{ "1", "true", "yes" }) |v| {
+        _ = setenv(name, v, 1);
+        try std.testing.expect(fromEnv().permissive_auth);
+    }
+    // The other switches read the same way.
+    _ = setenv("REALMD_REQUIRE_GS", "0", 1);
+    defer _ = unsetenv("REALMD_REQUIRE_GS");
+    try std.testing.expect(!fromEnv().require_gs);
 }
 
 /// An extension's own configuration, read from `REALMD_EXT_<NAME>_<KEY>`.
@@ -155,12 +201,10 @@ pub const ExtConfig = struct {
         return std.fmt.parseInt(T, v, 10) catch default;
     }
 
-    /// Present and not one of the words that mean "off". Set-means-on is how the realm's own
-    /// switches already read (`REALMD_TRACE`), and an explicit `=0` still turns one off.
+    /// Present and not one of the words that mean "off": the same reading as the realm's own
+    /// switches (`isOn`), so an explicit `=0` turns one off.
     pub fn flag(e: ExtConfig, key: []const u8) bool {
-        const v = e.get(key) orelse return false;
-        return !(std.ascii.eqlIgnoreCase(v, "0") or std.ascii.eqlIgnoreCase(v, "false") or
-            std.ascii.eqlIgnoreCase(v, "no") or v.len == 0);
+        return isOn(e.get(key));
     }
 
     /// Build the sentinel-terminated env var name. Null if it would not fit, which is a name or
@@ -222,11 +266,11 @@ pub fn fromEnv() Config {
     if (env("REALMD_AD_URL")) |v| c.ad_url = v;
     if (env("REALMD_REALM_ADDR")) |v| c.realm_addr = v;
     if (env("REALMD_DATA_DIR")) |v| c.data_dir = v;
-    if (env("REALMD_SHARED")) |_| c.shared = true;
-    if (env("REALMD_CAPTURE")) |_| c.capture = true;
+    c.shared = envFlag("REALMD_SHARED");
+    c.capture = envFlag("REALMD_CAPTURE");
     c.health_port = envPort("REALMD_HEALTH_PORT", c.health_port);
-    if (env("REALMD_LOG_JSON")) |_| c.log_json = true;
-    if (env("REALMD_REQUIRE_GS")) |_| c.require_gs = true;
+    c.log_json = envFlag("REALMD_LOG_JSON");
+    c.require_gs = envFlag("REALMD_REQUIRE_GS");
     if (env("REALMD_SHUTDOWN_GRACE_MS")) |v| c.shutdown_grace_ms = std.fmt.parseInt(u32, v, 10) catch c.shutdown_grace_ms;
     if (env("REALMD_REDIS_ADDR")) |v| c.redis_addr = v;
     if (env("REALMD_PG_DSN")) |v| c.pg_dsn = v;
@@ -234,7 +278,7 @@ pub fn fromEnv() Config {
     if (env("REALMD_ADMIN_SECRET")) |v| c.admin_secret = v;
     if (env("REALMD_ADMIN_BOOTSTRAP")) |v| c.admin_bootstrap = v;
     if (env("REALMD_SEED_ACCOUNTS")) |v| c.seed_accounts = v;
-    if (env("REALMD_PERMISSIVE_AUTH")) |_| c.permissive_auth = true;
+    c.permissive_auth = envFlag("REALMD_PERMISSIVE_AUTH");
     if (env("REALMD_TRUSTED_AUTH_HEADER")) |v| c.trusted_auth_header = v;
     return c;
 }

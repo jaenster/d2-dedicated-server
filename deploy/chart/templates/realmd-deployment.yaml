@@ -71,8 +71,8 @@ spec:
               valueFrom:
                 secretKeyRef: { name: {{ $pgSecret | quote }}, key: {{ $pgKey | quote }} }
             {{- if .Values.requireGS }}
-            # Presence is what enables it (config.zig reads only whether it is set), so it is
-            # omitted entirely rather than set to "0", which would still turn it on.
+            # Omitted when off. "0" reads as off too (config.isOn), but realmd releases before that
+            # read the switch by presence, so leaving it out is what is off on every version.
             - name: REALMD_REQUIRE_GS
               value: "1"
             {{- end }}
@@ -81,7 +81,7 @@ spec:
             - name: REALMD_SHUTDOWN_GRACE_MS
               value: {{ .Values.realmd.shutdownGraceMs | quote }}
             {{- if .Values.permissiveAuth }}
-            # Presence is what enables it, so it is omitted entirely rather than set to 0.
+            # Omitted when off, for the same reason as REALMD_REQUIRE_GS above.
             - name: REALMD_PERMISSIVE_AUTH
               value: "1"
             {{- end }}

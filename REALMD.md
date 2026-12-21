@@ -56,6 +56,11 @@ to it. See [`docs/redis.md`](docs/redis.md).
 | `REALMD_LOG_JSON` | off | structured JSON logs to stdout (for Loki) |
 | `REALMD_CAPTURE` | off | hexdump raw bytes instead of speaking the protocol |
 
+Switches (every on/off variable above, plus `REALMD_SHARED`, `REALMD_REQUIRE_GS`, `REALMD_TRACE`,
+`REALMD_MODERN_CHALLENGE`, `REALMD_INGRESS_TRACE` and an extension's `flag`) are off when unset,
+empty, `0`, `false` or `no` (any case), and on for anything else. realmd logs the auth switches it
+actually read at startup (`auth: permissive_auth=...`).
+
 Clients before 1.10 (1.07, 1.08 and a genuine 1.09, version byte 9 or lower) are told to version
 with `IX86ver1.mpq` instead of `ver-IX86-1.mpq`, and fetch it over BNFTP from
 `$REALMD_DATA_DIR/bnftp/`. It is not part of the image: build and place it with
