@@ -18,6 +18,12 @@ const log = infra.log;
 const TOKEN_OFFSET: usize = 5;
 const GAMELOGON_ID: u8 = 0x68;
 const MIN_LOGON_BYTES: usize = TOKEN_OFFSET + 2;
+// The first bytes are held in the Conn itself, not a pool buffer, so a crowd of connections that
+// never finish their logon cannot starve established sessions of splice buffers. Routing needs
+// only MIN_LOGON_BYTES and reads stop there; whatever else the client sent waits in the kernel
+// and is spliced in order once the session is open, so no logon is ever too long for this.
+// 64 holds the whole 37-byte 1.14d GAMELOGON, which the client sends alone and then waits.
+const LOGON_CAP: usize = 64;
 
 /// How many leading bytes of a GS→client buffer are the engine's 0xAF greeting frame that d2ingress
 /// must strip (see stripGsGreeting). Returns 0 when `buf` does not begin with a COMPLETE 0xAF
@@ -80,6 +86,11 @@ const REDIS_IN_SZ: usize = 64 * 1024; // reply bytes awaiting parse
 // deadline at all; dead ones of those are found by TCP keepalive (setKeepAlive).
 const SETUP_MS: i64 = 15_000;
 const DRAIN_MS: i64 = 5_000;
+// A parked splice buffer is a claim on the shared pool. STALL_MS bounds how long one may sit
+// undrained while neither side has EOF'd: a peer that stops reading (zero window, which keepalive
+// never sees as dead) would otherwise pin it for good, and enough of them freeze every session.
+// 4 KiB unsent for 30 s is no live game connection.
+const STALL_MS: i64 = 30_000;
 // accept() failing for want of fds leaves the listener readable, so polling it again at once is a
 // 100% CPU spin that frees nothing. Park the listener this long instead.
 const ACCEPT_BACKOFF_MS: i64 = 250;
@@ -281,16 +292,20 @@ fn connectResult(fd: c_int) c_int {
 
 const State = enum { free, handshake, awaiting_route, connecting, open };
 
-/// One client⇄GS pairing. A direction holds a pooled buffer ONLY while stalled (or, for
-/// c2g, while holding the first packet through handshake/lookup/connect): `c2g`/`g2c` is the
-/// buffer index (-1 = none), `*_off..*_len` the unsent slice. `slot`/`gen` identify this
-/// connection for async redis replies (gen bumped on reuse so a stale reply is discarded).
+/// One client-GS pairing. A direction holds a pooled buffer ONLY while stalled: `c2g`/`g2c` is
+/// the buffer index (-1 = none), `*_off..*_len` the unsent slice. The client's first bytes live
+/// in `logon` through handshake/lookup/connect and are replayed to the GS before any other
+/// client read. `slot`/`gen` identify this connection for async redis replies (gen bumped on
+/// reuse so a stale reply is discarded).
 const Conn = struct {
     state: State = .free,
     cli: c_int = -1,
     gs: c_int = -1,
     slot: u32 = 0,
     gen: u32 = 0,
+    logon: [LOGON_CAP]u8 = undefined,
+    logon_off: u8 = 0,
+    logon_len: u8 = 0,
     c2g: i32 = -1,
     c2g_off: u32 = 0,
     c2g_len: u32 = 0,
@@ -303,6 +318,24 @@ const Conn = struct {
     g2c_bytes: u64 = 0, // total bytes spliced GS->client
     gs_greeted: bool = false, // stripped the GS's one leading 0xAF00 greeting yet?
     deadline: i64 = 0, // monotonic ms this connection is closed at; 0 = none (healthy .open)
+
+    fn logonPending(c: *const Conn) bool {
+        return c.logon_off < c.logon_len;
+    }
+
+    /// Replay the (token-rewritten) logon to the GS from the Conn's own storage. A short or
+    /// EAGAIN write keeps the rest for the next POLLOUT; client reads wait until it is all sent.
+    fn flushLogon(c: *Conn) void {
+        const s = c.logon[c.logon_off..c.logon_len];
+        const w = write(c.gs, s.ptr, s.len);
+        if (w <= 0) {
+            if (w < 0 and lastErrno() == EAGAIN) return;
+            c.logon_off = c.logon_len;
+            c.gs_eof = true;
+            return;
+        }
+        c.logon_off += @intCast(w);
+    }
 };
 
 const RedisState = enum { disconnected, connecting, ready };
@@ -317,7 +350,7 @@ const ParsedReply = struct {
 
 /// The whole gateway, as one value that lives on main()'s stack (no globals, no heap).
 const Gateway = struct {
-    // Buffer pool: POOL_N fixed buffers handed out only to stalled connections.
+    // Buffer pool: POOL_N fixed buffers handed out only to stalled .open sessions.
     pool: [POOL_N][BUF_SZ]u8 = undefined,
     pool_free: [POOL_N]u16 = undefined,
     pool_top: usize = 0,
@@ -347,6 +380,7 @@ const Gateway = struct {
     // lowered to what the fd limit can actually hold (connCapFor).
     setup_ms: i64 = SETUP_MS,
     drain_ms: i64 = DRAIN_MS,
+    stall_ms: i64 = STALL_MS,
     accept_backoff_ms: i64 = ACCEPT_BACKOFF_MS,
     conn_cap: usize = MAX_CONN,
     accept_paused_until: i64 = 0, // listener left out of poll() until then (fd exhaustion)
@@ -529,13 +563,12 @@ const Gateway = struct {
             g.closeConn(c);
             return;
         }
-        // c2g still holds the original first packet; rewrite its token to the GS gameid.
-        const bi: u16 = @intCast(c.c2g);
-        // The realm-minted token the client presented (before we rewrite it) — log it
+        // `logon` still holds the original first packet; rewrite its token to the GS gameid.
+        // The realm-minted token the client presented (before we rewrite it) - log it
         // next to the GS gameid so a trace links client token -> GS game. The gameid we
         // write here IS the GS game's nToken, i.e. the `token` field in the GS event log.
-        const client_token = std.mem.readInt(u16, g.pool[bi][TOKEN_OFFSET..][0..2], .little);
-        std.mem.writeInt(u16, g.pool[bi][TOKEN_OFFSET..][0..2], @truncate(pr.gameid), .little);
+        const client_token = std.mem.readInt(u16, c.logon[TOKEN_OFFSET..][0..2], .little);
+        std.mem.writeInt(u16, c.logon[TOKEN_OFFSET..][0..2], @truncate(pr.gameid), .little);
         const d = dialNonBlock(pr.ip, pr.port) orelse {
             log.line("d2ingress", "GS {d}.{d}.{d}.{d}:{d} dial failed", .{ pr.ip[0], pr.ip[1], pr.ip[2], pr.ip[3], pr.port });
             g.closeConn(c);
@@ -579,7 +612,9 @@ const Gateway = struct {
                 next = @min(next, c.deadline);
                 continue;
             }
-            if (c.state == .open)
+            if (c.state == .open and !c.cli_eof and !c.gs_eof)
+                log.line("d2ingress", "splice stalled for {d} ms (client->GS parked={} GS->client parked={}) - closing both sides", .{ g.stall_ms, c.c2g >= 0, c.g2c >= 0 })
+            else if (c.state == .open)
                 log.line("d2ingress", "half-closed connection not finished after {d} ms (cli_eof={} gs_eof={}) - closing both sides", .{ g.drain_ms, c.cli_eof, c.gs_eof })
             else
                 log.line("d2ingress", "connection still in {s} after {d} ms - dropping", .{ @tagName(c.state), g.setup_ms });
@@ -642,12 +677,10 @@ const Gateway = struct {
             switch (c.state) {
                 .free, .awaiting_route => {}, // awaiting_route waits on redis, no fds of its own
                 .handshake => {
-                    if (c.c2g >= 0 or have_buf) {
-                        pfds[n] = .{ .fd = c.cli, .events = posix.POLL.IN, .revents = 0 };
-                        owner[n] = c;
-                        is_gs[n] = false;
-                        n += 1;
-                    }
+                    pfds[n] = .{ .fd = c.cli, .events = posix.POLL.IN, .revents = 0 };
+                    owner[n] = c;
+                    is_gs[n] = false;
+                    n += 1;
                 },
                 .connecting => {
                     pfds[n] = .{ .fd = c.gs, .events = posix.POLL.OUT, .revents = 0 };
@@ -657,7 +690,8 @@ const Gateway = struct {
                 },
                 .open => {
                     var cev: i16 = 0;
-                    if (!c.cli_eof and c.c2g < 0 and have_buf) cev |= posix.POLL.IN;
+                    // No client read until the logon is replayed: its bytes must reach the GS first.
+                    if (!c.cli_eof and c.c2g < 0 and !c.logonPending() and have_buf) cev |= posix.POLL.IN;
                     if (c.g2c >= 0 and c.g2c_off < c.g2c_len) cev |= posix.POLL.OUT;
                     if (cev != 0) {
                         pfds[n] = .{ .fd = c.cli, .events = cev, .revents = 0 };
@@ -667,7 +701,7 @@ const Gateway = struct {
                     }
                     var gev: i16 = 0;
                     if (!c.gs_eof and c.g2c < 0 and have_buf) gev |= posix.POLL.IN;
-                    if (c.c2g >= 0 and c.c2g_off < c.c2g_len) gev |= posix.POLL.OUT;
+                    if ((c.c2g >= 0 and c.c2g_off < c.c2g_len) or c.logonPending()) gev |= posix.POLL.OUT;
                     if (gev != 0) {
                         pfds[n] = .{ .fd = c.gs, .events = gev, .revents = 0 };
                         owner[n] = c;
@@ -769,25 +803,15 @@ const Gateway = struct {
         }
     }
 
-    /// Accumulate the client's first bytes (in a pooled c2g buffer) until we can read the
-    /// GAMELOGON token, then fire an ASYNC redis GET and park in .awaiting_route.
+    /// Accumulate the client's first bytes (in the Conn's own `logon`, never a pool buffer) until
+    /// we can read the GAMELOGON token, then fire an ASYNC redis GET and park in .awaiting_route.
     fn serviceHandshake(g: *Gateway, c: *Conn, re: i16) void {
         if (re & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0 and re & posix.POLL.IN == 0) {
             g.closeConn(c);
             return;
         }
-        if (c.c2g < 0) {
-            const bi = g.poolAcquire() orelse return;
-            c.c2g = bi;
-            c.c2g_off = 0;
-            c.c2g_len = 0;
-        }
-        const bi: u16 = @intCast(c.c2g);
-        if (c.c2g_len >= BUF_SZ) {
-            g.closeConn(c);
-            return;
-        }
-        const tail = g.pool[bi][c.c2g_len..];
+        // Reads stop at MIN_LOGON_BYTES (< LOGON_CAP), so there is always room here.
+        const tail = c.logon[c.logon_len..];
         const got = read(c.cli, tail.ptr, tail.len);
         if (got == 0) {
             g.closeConn(c);
@@ -798,18 +822,18 @@ const Gateway = struct {
             g.closeConn(c);
             return;
         }
-        const before: u32 = c.c2g_len;
-        c.c2g_len += @intCast(got);
+        const before = c.logon_len;
+        c.logon_len += @intCast(got);
         c.c2g_bytes += @intCast(got);
-        if (trace) log.hexdump("d2ingress C->GS (logon)", g.pool[bi][before..c.c2g_len]);
-        if (c.c2g_len < MIN_LOGON_BYTES) return;
+        if (trace) log.hexdump("d2ingress C->GS (logon)", c.logon[before..c.logon_len]);
+        if (c.logon_len < MIN_LOGON_BYTES) return;
 
-        if (g.pool[bi][0] != GAMELOGON_ID) {
-            log.line("d2ingress", "first packet id 0x{x:0>2} != GAMELOGON 0x68 — dropping", .{g.pool[bi][0]});
+        if (c.logon[0] != GAMELOGON_ID) {
+            log.line("d2ingress", "first packet id 0x{x:0>2} != GAMELOGON 0x68 - dropping", .{c.logon[0]});
             g.closeConn(c);
             return;
         }
-        const token = std.mem.readInt(u16, g.pool[bi][TOKEN_OFFSET..][0..2], .little);
+        const token = std.mem.readInt(u16, c.logon[TOKEN_OFFSET..][0..2], .little);
         // Async: pipeline the GET; the reply (a later poll wake on the redis fd) finishes the
         // setup in applyReply. The loop serves everyone else meanwhile.
         if (!g.redisRequestRoute(c, token)) {
@@ -841,7 +865,9 @@ const Gateway = struct {
 
     fn serviceOpen(g: *Gateway, c: *Conn, gs_side: bool, re: i16) void {
         if (gs_side) {
-            if (re & posix.POLL.OUT != 0) g.flush(c.gs, &c.c2g, &c.c2g_off, &c.c2g_len, &c.gs_eof);
+            if (re & posix.POLL.OUT != 0) {
+                if (c.logonPending()) c.flushLogon() else g.flush(c.gs, &c.c2g, &c.c2g_off, &c.c2g_len, &c.gs_eof);
+            }
             // First GS read carries the leading 0xAF greeting that d2ingress must strip (see
             // stripGsGreeting); every read after that is a verbatim splice.
             if (re & posix.POLL.IN != 0) {
@@ -971,9 +997,10 @@ const Gateway = struct {
     }
 
     fn propagateEofAndMaybeClose(g: *Gateway, c: *Conn) void {
-        if (c.cli_eof and c.c2g < 0) _ = shutdown(c.gs, 1);
+        const c2g_idle = c.c2g < 0 and !c.logonPending();
+        if (c.cli_eof and c2g_idle) _ = shutdown(c.gs, 1);
         if (c.gs_eof and c.g2c < 0) _ = shutdown(c.cli, 1);
-        const c2g_done = c.cli_eof and c.c2g < 0;
+        const c2g_done = c.cli_eof and c2g_idle;
         const g2c_done = c.gs_eof and c.g2c < 0;
         if (c2g_done and g2c_done) {
             g.closeConn(c);
@@ -983,7 +1010,14 @@ const Gateway = struct {
         // expireDeadlines closes both fds. Waiting on the peer's FIN alone leaked the pair
         // forever whenever that FIN never came. The clock starts at the EOF, not after the
         // flush, so a parked write the peer never drains is bounded by the same window.
-        if (c.deadline == 0 and (c.cli_eof or c.gs_eof)) c.deadline = nowMs() + g.drain_ms;
+        // A parked pool buffer with both sides up gets stall_ms to drain (see STALL_MS); a
+        // drained one clears the clock. The drain window above takes over once a side EOFs.
+        if (c.cli_eof or c.gs_eof) {
+            const drain_at = nowMs() + g.drain_ms;
+            if (c.deadline == 0 or c.deadline > drain_at) c.deadline = drain_at;
+        } else if (c.c2g >= 0 or c.g2c >= 0) {
+            if (c.deadline == 0) c.deadline = nowMs() + g.stall_ms;
+        } else c.deadline = 0;
     }
 };
 
@@ -1073,6 +1107,7 @@ const TestRig = struct {
         g.init();
         g.setup_ms = 150;
         g.drain_ms = 150;
+        g.stall_ms = 150;
         g.accept_backoff_ms = 100;
         const lfd = try listenTcp("127.0.0.1", 0);
         const redis_lfd = try listenTcp("127.0.0.1", 0);
@@ -1244,17 +1279,101 @@ test "loop: a connection that never sends GAMELOGON is dropped after setup_ms" {
     defer r.deinit();
     const idle_cli = try r.dialGateway(); // says nothing at all
     defer _ = close(idle_cli);
-    const partial_cli = try r.dialGateway(); // says too little to route: holds a pool buffer
+    const partial_cli = try r.dialGateway(); // says too little to route
     defer _ = close(partial_cli);
     try r.untilActive(2, TestRig.WAIT_MS);
     try TestRig.send(partial_cli, &.{ GAMELOGON_ID, 1, 2 });
     r.idle(20);
-    try std.testing.expect(r.g.pool_top < POOL_N);
+    try std.testing.expectEqual(@as(u8, 3), r.g.conns[r.g.active[1]].logon_len); // held in the Conn
     try r.untilActive(0, r.g.setup_ms * 4);
     try std.testing.expectEqual(POOL_N, r.g.pool_top);
     var buf: [8]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 2), try r.recv(idle_cli, &buf)); // the 0xAF00 it was sent
     try std.testing.expectEqual(@as(usize, 0), try r.recv(idle_cli, &buf)); // then closed
+}
+
+test "loop: a pool's worth of stalled handshakes cannot freeze an established session" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    r.g.setup_ms = 60_000; // the stalls must outlast the test, as they would a 15 s window
+    _ = raiseFdLimit(); // both ends of every stalled connection live in this process
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+
+    // More one-byte handshakes than the pool has buffers, each left hanging.
+    const n_stall = POOL_N + 8;
+    var stalled: [n_stall]c_int = undefined;
+    var n_open: usize = 0;
+    defer for (stalled[0..n_open]) |fd| {
+        _ = close(fd);
+    };
+    for (&stalled) |*fd| {
+        fd.* = try r.dialGateway();
+        n_open += 1;
+        try r.untilActive(n_open + 1, TestRig.WAIT_MS);
+    }
+    for (stalled) |fd| try TestRig.send(fd, &.{GAMELOGON_ID});
+    r.idle(50);
+    try std.testing.expectEqual(@as(usize, n_stall + 1), r.g.n_active);
+    try std.testing.expectEqual(POOL_N, r.g.pool_top);
+
+    // The session still splices both ways, more than one buffer's worth each.
+    var big: [3 * BUF_SZ]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    var buf: [3 * BUF_SZ]u8 = undefined;
+    for ([_][2]c_int{ .{ s.gs, s.cli }, .{ s.cli, s.gs } }) |pair| {
+        try TestRig.send(pair[0], &big);
+        var have: usize = 0;
+        while (have < big.len) {
+            const got = try r.recv(pair[1], buf[have..]);
+            try std.testing.expect(got > 0);
+            have += got;
+        }
+        try std.testing.expectEqualSlices(u8, &big, buf[0..have]);
+    }
+}
+
+test "loop: a client that stops reading loses its session after stall_ms, not before it drains" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+    var chunk: [BUF_SZ]u8 = undefined;
+    @memset(&chunk, 0x5A);
+    var sink: [64 * 1024]u8 = undefined;
+
+    // Fill the client's socket until the gateway has to park GS->client bytes in a pool buffer.
+    const fill = struct {
+        fn untilParked(rig: *TestRig, conn: *Conn, gs: c_int, bytes: []const u8) !void {
+            const end = nowMs() + 10 * TestRig.WAIT_MS;
+            while (conn.g2c < 0) {
+                if (nowMs() > end) return error.TimedOut;
+                _ = write(gs, bytes.ptr, bytes.len);
+                rig.tick();
+            }
+        }
+    }.untilParked;
+    r.g.stall_ms = 10 * TestRig.WAIT_MS; // room to drain the first time round
+    try fill(&r, s.conn, s.gs, &chunk);
+    try std.testing.expect(s.conn.deadline != 0);
+
+    // The client drains everything: the parked buffer goes back and the clock is cleared.
+    var quiet: usize = 0;
+    while (quiet < 20) {
+        if (read(s.cli, &sink, sink.len) > 0) quiet = 0 else quiet += 1;
+        r.tick();
+    }
+    try std.testing.expectEqual(State.open, s.conn.state);
+    try std.testing.expectEqual(@as(i64, 0), s.conn.deadline);
+    try std.testing.expectEqual(POOL_N, r.g.pool_top);
+
+    // Parked again and never drained: the session goes and its buffer with it.
+    r.g.stall_ms = 150;
+    try fill(&r, s.conn, s.gs, &chunk);
+    try r.untilActive(0, r.g.stall_ms * 4);
+    try std.testing.expectEqual(POOL_N, r.g.pool_top);
 }
 
 test "loop: a route lookup redis never answers is dropped, and its late reply is discarded" {
