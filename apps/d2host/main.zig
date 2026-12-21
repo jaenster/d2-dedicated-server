@@ -23,6 +23,7 @@ const charsave = @import("d2engine").charsave;
 const saveinterval = @import("d2engine").saveinterval;
 const seats = @import("gs_seats");
 const build_options = @import("build_options");
+const isOn = @import("realm_infra").config.isOn;
 const health = @import("health.zig");
 const game_records_mod = @import("game_records.zig");
 
@@ -1538,8 +1539,7 @@ fn probeable(comptime v: d2version.Version) bool {
 /// `ready()` currently accepts; naming an unready or unknown one is reported by `main`, not here.
 fn envFlag(comptime name: [:0]const u8) bool {
     var buf: [16]u8 = undefined;
-    const v = env(name, &buf) orelse return false;
-    return !std.mem.eql(u8, v, "0");
+    return isOn(env(name, &buf));
 }
 
 fn resolveVersion() d2version.Version {
@@ -1872,7 +1872,7 @@ fn run(comptime version: d2version.Version, install_dir: ?[*:0]const u8) !void {
     // turns it off for a genuine same-version client.
     if (GetProcAddress(d2net, "D2NET_SetTranslate114dJoin")) |p| {
         var b: [8]u8 = undefined;
-        const on: u32 = if (env("D2HOST_ACCEPT_114D_CLIENT", &b)) |v| @intFromBool(!std.mem.eql(u8, v, "0")) else 1;
+        const on: u32 = if (env("D2HOST_ACCEPT_114D_CLIENT", &b)) |v| @intFromBool(isOn(v)) else 1;
         @as(*const fn (u32) callconv(.winapi) void, @ptrCast(@alignCast(p)))(on);
         if (on != 0) say("d2host: accepting 1.14d clients (join packet translated)");
     }

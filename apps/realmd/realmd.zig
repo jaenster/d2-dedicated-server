@@ -157,6 +157,19 @@ pub fn run(init: std.process.Init.Minimal) !void {
     log.line("realmd", "starting instance={s} bind={s} bnet={d} realm={s}@{s} capture={}", .{
         cfg.instance_id, cfg.bind, cfg.bnet_port, cfg.realm_name, cfg.realm_addr, cfg.capture,
     });
+    // The switches that decide who gets in, as they were actually read: a switch the operator
+    // believes is off but is not has to show up in the first lines of the log, not in an account
+    // somebody else logged into.
+    log.line("realmd", "auth: permissive_auth={} (unknown accounts {s}, password-less accounts {s}) admin_token={} admins={} sso_header={}", .{
+        cfg.permissive_auth,
+        if (cfg.permissive_auth) "auto-register" else "rejected",
+        if (cfg.permissive_auth) "accept any password" else "refused",
+        cfg.admin_token.len > 0,
+        cfg.admins.len > 0,
+        cfg.trusted_auth_header.len > 0,
+    });
+    if (cfg.permissive_auth)
+        log.line("realmd", "WARNING REALMD_PERMISSIVE_AUTH is on: anybody can log on as any account without a password. Test realms only", .{});
     // Graceful shutdown for k8s rolling updates + readiness gating.
     health.require_gs = cfg.require_gs;
     // Admin API + web UI (served on the health port under /admin/*). Enabled by any of:
@@ -219,12 +232,15 @@ pub fn run(init: std.process.Init.Minimal) !void {
     log.line("realmd", "instance {s} (hash 0x{x})", .{ cfg.instance_id, state.instance_hash });
     bncs.realm_name = cfg.realm_name;
     bncs.permissive_auth = cfg.permissive_auth;
-    if (getenv("REALMD_TRACE") != null) {
+    if (config.envFlag("REALMD_TRACE")) {
         bncs.trace_packets = true; // hexdump the BNCS client stream
         d2cs.trace_packets = true; // and the MCP client stream
     }
-    if (getenv("REALMD_PRE109_GAME_EDGE") != null) gameedge.pre109 = true; // greet 1.07-1.09 clients a7 01 at the embedded edge
-    if (getenv("REALMD_MODERN_CHALLENGE") != null) bncs.modern_challenge = true; // CheckRevision.mpq+base64 (clientless probe)
+    if (config.envFlag("REALMD_PRE109_GAME_EDGE")) gameedge.pre109 = true; // greet 1.07-1.09 clients a7 01 at the embedded edge
+    if (config.envFlag("REALMD_MODERN_CHALLENGE")) bncs.modern_challenge = true; // CheckRevision.mpq+base64 (clientless probe)
+    log.line("realmd", "switches: trace={} pre109_game_edge={} modern_challenge={} shared={} require_gs={}", .{
+        bncs.trace_packets, gameedge.pre109, bncs.modern_challenge, cfg.shared, cfg.require_gs,
+    });
     // Which engine each client build is. Only matters on a realm hosting more than one; an
     // unmapped client resolves to no engine, which constrains nothing.
     if (getenv("REALMD_CLIENT_VERSIONS")) |v| version.configure(std.mem.span(v));

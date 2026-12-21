@@ -5,9 +5,9 @@
 //! Auth policy: version/checksum (SID_AUTH_CHECK) is still ACCEPTED (version MPQ
 //! verification is a later pass), but passwords are now REAL via Battle.net OLS
 //! (xSHA-1, see xsha1.zig). SID_CREATEACCOUNT2 stores xsha1(password); on
-//! SID_LOGONRESPONSE2 an unknown account auto-registers PASSWORD-LESS (back-compat
-//! for the bare-login path) and a password-protected account is verified by the
-//! OLS double-hash and rejected on mismatch.
+//! SID_LOGONRESPONSE2 a password-protected account is verified by the OLS double-hash
+//! and rejected on mismatch. Unknown and password-less accounts are refused, unless
+//! REALMD_PERMISSIVE_AUTH (test realms) auto-registers the one and admits the other.
 //!
 //! Framing: each packet is `FF <id:u8> <len:u16 LE>` where len includes the
 //! 4-byte header. The very first byte on the socket is a protocol selector
@@ -643,7 +643,8 @@ fn onLogon(c: *Conn, tag: []const u8, body: []const u8, legacy: bool) void {
 // and verified bit-for-bit against a real 1.14d client login (see xsha1.zig tests), so
 // SID_LOGONRESPONSE2 hashes from the genuine client now match. REALMD_PERMISSIVE_AUTH only
 // governs UNKNOWN accounts: permissive auto-registers them password-less (legacy/test
-// convenience); strict (default) rejects them with LOGON_NO_ACCOUNT.
+// convenience) and lets password-less accounts in; strict (default) rejects unknown accounts
+// with LOGON_NO_ACCOUNT and password-less ones with LOGON_BAD_PASSWORD.
 pub var permissive_auth: bool = false;
 
 fn logonResult(c: *Conn, server_token: u32, got: [20]u8, by_extension: *bool) u32 {
@@ -685,18 +686,37 @@ fn logonResult(c: *Conn, server_token: u32, got: [20]u8, by_extension: *bool) u3
             .reject_no_account => LOGON_NO_ACCOUNT,
         };
     }
-    const has_pw = store.accountPwHash(acct, &stored) orelse {
-        if (permissive_auth) {
+    const has_pw = store.accountPwHash(acct, &stored);
+    const proof_ok = has_pw == true and auth.verify(stored, req);
+    return switch (stockLogon(has_pw, permissive_auth, proof_ok)) {
+        .ok => LOGON_OK,
+        .bad_password => LOGON_BAD_PASSWORD,
+        .no_account => LOGON_NO_ACCOUNT,
+        .register => blk: {
             // Auto-registration is still a creation, so an extension gating who may exist gets
-            // asked here too — otherwise a permissive realm is a hole straight past it.
-            if (!hook.accountCreate(acct)) return LOGON_NO_ACCOUNT;
+            // asked here too - otherwise a permissive realm is a hole straight past it.
+            if (!hook.accountCreate(acct)) break :blk LOGON_NO_ACCOUNT;
             _ = store.createAccount(acct, null); // legacy: auto-register password-less
-            return LOGON_OK;
-        }
-        return LOGON_NO_ACCOUNT; // strict: a brand-new name is rejected, not auto-created
+            break :blk LOGON_OK;
+        },
     };
-    if (!has_pw) return LOGON_OK; // password-less account: nothing to verify
-    return if (auth.verify(stored, req)) LOGON_OK else LOGON_BAD_PASSWORD;
+}
+
+const StockLogon = enum { ok, bad_password, no_account, register };
+
+/// The stock logon decision, from what the store holds for the account (`has_pw`: null = no such
+/// account, false = exists without a password) and whether the proof matched the stored hash.
+fn stockLogon(has_pw: ?bool, permissive: bool, proof_ok: bool) StockLogon {
+    const with_pw = has_pw orelse
+        // strict: a brand-new name is rejected, not auto-created
+        return if (permissive) .register else .no_account;
+    // A password-less account has nothing to check a proof against. Permissive realms made them
+    // and accept them; a strict realm refuses them, or every account created while the realm was
+    // permissive (or seeded/bootstrapped without a password) would take any password at all. An
+    // operator gives one a password through the admin API (`POST /admin/accounts/password`).
+    // Refused as a wrong password, not as no such account: the name does exist.
+    if (!with_pw) return if (permissive) .ok else .bad_password;
+    return if (proof_ok) .ok else .bad_password;
 }
 
 fn onCreateAccount(c: *Conn, tag: []const u8, body: []const u8, legacy: bool) void {
@@ -1849,7 +1869,10 @@ fn onQueryAdURL(c: *Conn, tag: []const u8) void {
 // SID_CHANGEPASSWORD (0x31): { u32 clientToken, u32 serverToken, u8[20] oldProof
 // (OLS double-hash of the OLD password, exactly as LOGONRESPONSE2), u8[20] newHash
 // (single xSHA-1 of the NEW password), STRING username }. Verify the old proof
-// against the stored hash, then store the new hash. Reply u32 status (0=success).
+// against the stored hash, then store the new hash. Reply u32 status, 1 = changed and 0 =
+// refused: the opposite of LOGONRESPONSE2. The 1.14d client fails the change on anything but 1
+// (D2Launch EnterEmailMessagePumper @0x43c367 `cmp [ebp+8],1`), and its 0x31 handler
+// (Bnclient IncomingChangePassword @0x520c80) routes a 0 to the "wrong password" state.
 fn onChangePassword(c: *Conn, tag: []const u8, body: []const u8) void {
     var r = proto.Reader.init(body);
     const client_token = r.getU32();
@@ -1880,9 +1903,13 @@ fn onChangePassword(c: *Conn, tag: []const u8, body: []const u8) void {
 
     var buf: [16]u8 = undefined;
     var w = startPacket(&buf, SID_CHANGEPASSWORD);
-    w.putU32(if (ok) 0 else 1); // 0 = success
+    w.putU32(changePasswordStatus(ok));
     finish(c, &w);
     log.line(tag, "changepassword '{s}' -> {s}", .{ user, if (ok) "ok" else "denied" });
+}
+
+fn changePasswordStatus(ok: bool) u32 {
+    return if (ok) 1 else 0;
 }
 
 // SID_SETEMAIL (0x59): { STRING email }. The client registers an email for its
@@ -2136,4 +2163,23 @@ test "only the client's four profile fields are keys" {
     try std.testing.expect(profileKey("") == null);
     var b: [8]u8 = undefined;
     try std.testing.expectEqualStrings("jaenster", lowerName(&b, "JaEnsTer"));
+}
+
+test "strict logon refuses unknown and password-less accounts; permissive admits them" {
+    // strict (the default)
+    try std.testing.expectEqual(StockLogon.no_account, stockLogon(null, false, false));
+    try std.testing.expectEqual(StockLogon.bad_password, stockLogon(false, false, false));
+    // a password-less account never had a proof to match, so `proof_ok` cannot open it either
+    try std.testing.expectEqual(StockLogon.bad_password, stockLogon(false, false, true));
+    try std.testing.expectEqual(StockLogon.ok, stockLogon(true, false, true));
+    try std.testing.expectEqual(StockLogon.bad_password, stockLogon(true, false, false));
+    // permissive
+    try std.testing.expectEqual(StockLogon.register, stockLogon(null, true, false));
+    try std.testing.expectEqual(StockLogon.ok, stockLogon(false, true, false));
+    try std.testing.expectEqual(StockLogon.bad_password, stockLogon(true, true, false));
+}
+
+test "SID_CHANGEPASSWORD answers 1 for changed and 0 for refused, as the client reads it" {
+    try std.testing.expectEqual(@as(u32, 1), changePasswordStatus(true));
+    try std.testing.expectEqual(@as(u32, 0), changePasswordStatus(false));
 }

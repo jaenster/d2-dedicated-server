@@ -18,6 +18,12 @@ const log = infra.log;
 const TOKEN_OFFSET: usize = 5;
 const GAMELOGON_ID: u8 = 0x68;
 const MIN_LOGON_BYTES: usize = TOKEN_OFFSET + 2;
+// The first bytes are held in the Conn itself, not a pool buffer, so a crowd of connections that
+// never finish their logon cannot starve established sessions of splice buffers. Routing needs
+// only MIN_LOGON_BYTES and reads stop there; whatever else the client sent waits in the kernel
+// and is spliced in order once the session is open, so no logon is ever too long for this.
+// 64 holds the whole 37-byte 1.14d GAMELOGON, which the client sends alone and then waits.
+const LOGON_CAP: usize = 64;
 
 /// How many leading bytes of a GS→client buffer are the engine's 0xAF greeting frame that d2ingress
 /// must strip (see stripGsGreeting). Returns 0 when `buf` does not begin with a COMPLETE 0xAF
@@ -72,6 +78,30 @@ const BUF_SZ: usize = 4 * 1024;
 const REDIS_OUT_SZ: usize = 64 * 1024; // pipelined GET commands awaiting send
 const REDIS_IN_SZ: usize = 64 * 1024; // reply bytes awaiting parse
 
+// Every connection holds a slot and up to two fds until something closes it, so every state that
+// waits on a peer has a clock. SETUP_MS bounds accept -> .open (handshake, route lookup, GS dial):
+// a scanner that connects and says nothing must not keep its fd. DRAIN_MS starts when either side
+// EOFs and bounds the half-closed tail: a client whose FIN never arrives (crash, NAT drop) used to
+// pin a FIN-WAIT-2 + CLOSE-WAIT pair forever. A session where neither side has EOF'd has no
+// deadline at all; dead ones of those are found by TCP keepalive (setKeepAlive).
+const SETUP_MS: i64 = 15_000;
+const DRAIN_MS: i64 = 5_000;
+// A parked splice buffer is a claim on the shared pool. STALL_MS bounds how long one may sit
+// undrained while neither side has EOF'd: a peer that stops reading (zero window, which keepalive
+// never sees as dead) would otherwise pin it for good, and enough of them freeze every session.
+// 4 KiB unsent for 30 s is no live game connection.
+const STALL_MS: i64 = 30_000;
+// accept() failing for want of fds leaves the listener readable, so polling it again at once is a
+// 100% CPU spin that frees nothing. Park the listener this long instead.
+const ACCEPT_BACKOFF_MS: i64 = 250;
+// fds that are not connection pairs: stdio, the listener, redis (plus a reconnect in flight), and
+// slack so a full table is hit before the fd limit and the excess accept can still be closed.
+const FD_RESERVE: usize = 16;
+// Keepalive on both legs: first probe after 60 s idle, then every 10 s, dead after 6 misses.
+const KEEPALIVE_IDLE_S: c_int = 60;
+const KEEPALIVE_INTVL_S: c_int = 10;
+const KEEPALIVE_CNT: c_int = 6;
+
 // bare libc: sockets, fcntl, poll, getaddrinfo (no net.zig — the gateway is bare)
 const posix = std.posix;
 const is_linux = builtin.target.os.tag == .linux;
@@ -102,8 +132,34 @@ fn lastErrno() c_int {
 }
 const EAGAIN: c_int = @backingInt(posix.E.AGAIN);
 const EINPROGRESS: c_int = @backingInt(posix.E.INPROGRESS);
+const EMFILE: c_int = @backingInt(posix.E.MFILE);
+const ENFILE: c_int = @backingInt(posix.E.NFILE);
+const ENOBUFS: c_int = @backingInt(posix.E.NOBUFS);
+const ENOMEM: c_int = @backingInt(posix.E.NOMEM);
 
-extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+// TCP keepalive knobs (IPPROTO_TCP level). Darwin names the idle time TCP_KEEPALIVE; Linux also
+// gets TCP_USER_TIMEOUT so unacked data to a vanished peer errors out on the same schedule.
+const IPPROTO_TCP: c_int = 6;
+const TCP_KEEPIDLE: c_int = if (is_linux) 4 else 0x10;
+const TCP_KEEPINTVL: c_int = if (is_linux) 5 else 0x101;
+const TCP_KEEPCNT: c_int = if (is_linux) 6 else 0x102;
+const TCP_USER_TIMEOUT: c_int = 18; // linux only
+
+fn setIntOpt(fd: c_int, level: c_int, opt: c_int, val: c_int) void {
+    _ = setsockopt(fd, level, opt, &val, @sizeOf(c_int));
+}
+
+/// Probe an idle peer so a session that died without a FIN or RST (power cut, NAT expiry) errors
+/// out of poll() instead of holding its slot forever. Best effort: a refused option is no reason
+/// to drop a player.
+fn setKeepAlive(fd: c_int) void {
+    setIntOpt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, 1);
+    setIntOpt(fd, IPPROTO_TCP, TCP_KEEPIDLE, KEEPALIVE_IDLE_S);
+    setIntOpt(fd, IPPROTO_TCP, TCP_KEEPINTVL, KEEPALIVE_INTVL_S);
+    setIntOpt(fd, IPPROTO_TCP, TCP_KEEPCNT, KEEPALIVE_CNT);
+    if (is_linux) setIntOpt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, (KEEPALIVE_IDLE_S + KEEPALIVE_INTVL_S * KEEPALIVE_CNT) * 1000);
+}
+
 // REALMD_INGRESS_TRACE=1 → hexdump every spliced chunk both directions (debug; verbose).
 var trace: bool = false;
 
@@ -236,16 +292,20 @@ fn connectResult(fd: c_int) c_int {
 
 const State = enum { free, handshake, awaiting_route, connecting, open };
 
-/// One client⇄GS pairing. A direction holds a pooled buffer ONLY while stalled (or, for
-/// c2g, while holding the first packet through handshake/lookup/connect): `c2g`/`g2c` is the
-/// buffer index (-1 = none), `*_off..*_len` the unsent slice. `slot`/`gen` identify this
-/// connection for async redis replies (gen bumped on reuse so a stale reply is discarded).
+/// One client-GS pairing. A direction holds a pooled buffer ONLY while stalled: `c2g`/`g2c` is
+/// the buffer index (-1 = none), `*_off..*_len` the unsent slice. The client's first bytes live
+/// in `logon` through handshake/lookup/connect and are replayed to the GS before any other
+/// client read. `slot`/`gen` identify this connection for async redis replies (gen bumped on
+/// reuse so a stale reply is discarded).
 const Conn = struct {
     state: State = .free,
     cli: c_int = -1,
     gs: c_int = -1,
     slot: u32 = 0,
     gen: u32 = 0,
+    logon: [LOGON_CAP]u8 = undefined,
+    logon_off: u8 = 0,
+    logon_len: u8 = 0,
     c2g: i32 = -1,
     c2g_off: u32 = 0,
     c2g_len: u32 = 0,
@@ -257,6 +317,25 @@ const Conn = struct {
     c2g_bytes: u64 = 0, // total bytes spliced client->GS (diagnostics)
     g2c_bytes: u64 = 0, // total bytes spliced GS->client
     gs_greeted: bool = false, // stripped the GS's one leading 0xAF00 greeting yet?
+    deadline: i64 = 0, // monotonic ms this connection is closed at; 0 = none (healthy .open)
+
+    fn logonPending(c: *const Conn) bool {
+        return c.logon_off < c.logon_len;
+    }
+
+    /// Replay the (token-rewritten) logon to the GS from the Conn's own storage. A short or
+    /// EAGAIN write keeps the rest for the next POLLOUT; client reads wait until it is all sent.
+    fn flushLogon(c: *Conn) void {
+        const s = c.logon[c.logon_off..c.logon_len];
+        const w = write(c.gs, s.ptr, s.len);
+        if (w <= 0) {
+            if (w < 0 and lastErrno() == EAGAIN) return;
+            c.logon_off = c.logon_len;
+            c.gs_eof = true;
+            return;
+        }
+        c.logon_off += @intCast(w);
+    }
 };
 
 const RedisState = enum { disconnected, connecting, ready };
@@ -271,7 +350,7 @@ const ParsedReply = struct {
 
 /// The whole gateway, as one value that lives on main()'s stack (no globals, no heap).
 const Gateway = struct {
-    // Buffer pool: POOL_N fixed buffers handed out only to stalled connections.
+    // Buffer pool: POOL_N fixed buffers handed out only to stalled .open sessions.
     pool: [POOL_N][BUF_SZ]u8 = undefined,
     pool_free: [POOL_N]u16 = undefined,
     pool_top: usize = 0,
@@ -297,6 +376,17 @@ const Gateway = struct {
     pend_head: usize = 0,
     pend_count: usize = 0,
 
+    // Limits (fields, not constants, so tests run them in milliseconds). conn_cap is MAX_CONN
+    // lowered to what the fd limit can actually hold (connCapFor).
+    setup_ms: i64 = SETUP_MS,
+    drain_ms: i64 = DRAIN_MS,
+    stall_ms: i64 = STALL_MS,
+    accept_backoff_ms: i64 = ACCEPT_BACKOFF_MS,
+    conn_cap: usize = MAX_CONN,
+    accept_paused_until: i64 = 0, // listener left out of poll() until then (fd exhaustion)
+    accept_starved: bool = false, // fd exhaustion already logged for this episode
+    table_full: bool = false, // full table already logged for this episode
+
     fn init(g: *Gateway) void {
         for (0..POOL_N) |i| g.pool_free[i] = @intCast(i);
         g.pool_top = POOL_N;
@@ -317,7 +407,7 @@ const Gateway = struct {
 
     // connection table
     fn allocConn(g: *Gateway) ?*Conn {
-        if (g.n_active >= MAX_CONN) return null;
+        if (g.n_active >= g.conn_cap) return null;
         const idx = g.active[g.n_active];
         g.n_active += 1;
         const c = &g.conns[idx];
@@ -473,20 +563,21 @@ const Gateway = struct {
             g.closeConn(c);
             return;
         }
-        // c2g still holds the original first packet; rewrite its token to the GS gameid.
-        const bi: u16 = @intCast(c.c2g);
-        // The realm-minted token the client presented (before we rewrite it) — log it
+        // `logon` still holds the original first packet; rewrite its token to the GS gameid.
+        // The realm-minted token the client presented (before we rewrite it) - log it
         // next to the GS gameid so a trace links client token -> GS game. The gameid we
         // write here IS the GS game's nToken, i.e. the `token` field in the GS event log.
-        const client_token = std.mem.readInt(u16, g.pool[bi][TOKEN_OFFSET..][0..2], .little);
-        std.mem.writeInt(u16, g.pool[bi][TOKEN_OFFSET..][0..2], @truncate(pr.gameid), .little);
+        const client_token = std.mem.readInt(u16, c.logon[TOKEN_OFFSET..][0..2], .little);
+        std.mem.writeInt(u16, c.logon[TOKEN_OFFSET..][0..2], @truncate(pr.gameid), .little);
         const d = dialNonBlock(pr.ip, pr.port) orelse {
             log.line("d2ingress", "GS {d}.{d}.{d}.{d}:{d} dial failed", .{ pr.ip[0], pr.ip[1], pr.ip[2], pr.ip[3], pr.port });
             g.closeConn(c);
             return;
         };
         c.gs = d.fd;
+        setKeepAlive(d.fd);
         c.state = if (d.connected) .open else .connecting;
+        if (d.connected) c.deadline = 0; // set up: no clock until a side EOFs
         log.line("d2ingress", "route client_token={d} -> GS {d}.{d}.{d}.{d}:{d} token={d}{s}", .{ client_token, pr.ip[0], pr.ip[1], pr.ip[2], pr.ip[3], pr.port, pr.gameid, if (d.connected) "" else " [connecting]" });
     }
 
@@ -510,140 +601,194 @@ const Gateway = struct {
         }
     }
 
+    /// Close every connection whose deadline has passed; return the earliest one still pending
+    /// (maxInt when none), which bounds the next poll() wait.
+    fn expireDeadlines(g: *Gateway, now: i64) i64 {
+        var next: i64 = std.math.maxInt(i64);
+        for (g.active[0..g.n_active]) |idx| {
+            const c = &g.conns[idx];
+            if (c.state == .free or c.deadline == 0) continue;
+            if (now < c.deadline) {
+                next = @min(next, c.deadline);
+                continue;
+            }
+            if (c.state == .open and !c.cli_eof and !c.gs_eof)
+                log.line("d2ingress", "splice stalled for {d} ms (client->GS parked={} GS->client parked={}) - closing both sides", .{ g.stall_ms, c.c2g >= 0, c.g2c >= 0 })
+            else if (c.state == .open)
+                log.line("d2ingress", "half-closed connection not finished after {d} ms (cli_eof={} gs_eof={}) - closing both sides", .{ g.drain_ms, c.cli_eof, c.gs_eof })
+            else
+                log.line("d2ingress", "connection still in {s} after {d} ms - dropping", .{ @tagName(c.state), g.setup_ms });
+            g.closeConn(c);
+        }
+        return next;
+    }
+
     // the event loop
     fn run(g: *Gateway, listen_fd: c_int) void {
+        while (true) g.step(listen_fd, -1);
+    }
+
+    /// One turn of the loop: expire deadlines, poll, service what woke. `max_wait_ms` caps the
+    /// poll() sleep (-1 = only the loop's own timers), which is what lets a test drive it.
+    fn step(g: *Gateway, listen_fd: c_int, max_wait_ms: c_int) void {
         var pfds: [MAX_CONN * 2 + 2]posix.pollfd = undefined;
         var owner: [MAX_CONN * 2 + 2]*Conn = undefined;
         var is_gs: [MAX_CONN * 2 + 2]bool = undefined;
 
-        while (true) {
-            // Reconnect redis at most once per REDIS_RECONNECT_MS — without this gate a
-            // down/unreachable redis spins connect() at ~100% CPU and floods it with SYNs.
-            if (g.redis_state == .disconnected and nowMs() >= g.redis_retry_at) {
-                g.redis_retry_at = nowMs() + REDIS_RECONNECT_MS;
-                g.redisConnect();
+        // Reconnect redis at most once per REDIS_RECONNECT_MS - without this gate a
+        // down/unreachable redis spins connect() at ~100% CPU and floods it with SYNs.
+        if (g.redis_state == .disconnected and nowMs() >= g.redis_retry_at) {
+            g.redis_retry_at = nowMs() + REDIS_RECONNECT_MS;
+            g.redisConnect();
+        }
+
+        const now = nowMs();
+        var wake = g.expireDeadlines(now);
+        g.compactClosed();
+
+        // A negative fd is skipped by poll(), so a parked listener keeps its slot at 0.
+        const accepting = now >= g.accept_paused_until;
+        if (!accepting) wake = @min(wake, g.accept_paused_until);
+        pfds[0] = .{ .fd = if (accepting) listen_fd else -1, .events = posix.POLL.IN, .revents = 0 };
+        var n: usize = 1;
+
+        // The redis fd, when present, sits right after the listener.
+        var redis_pi: i32 = -1;
+        if (g.redis_fd >= 0) {
+            var ev: i16 = 0;
+            switch (g.redis_state) {
+                .connecting => ev = posix.POLL.OUT,
+                .ready => {
+                    ev = posix.POLL.IN;
+                    if (g.redis_out_len > 0) ev |= posix.POLL.OUT;
+                },
+                .disconnected => {},
             }
+            if (ev != 0) {
+                pfds[n] = .{ .fd = g.redis_fd, .events = ev, .revents = 0 };
+                redis_pi = @intCast(n);
+                n += 1;
+            }
+        }
 
-            pfds[0] = .{ .fd = listen_fd, .events = posix.POLL.IN, .revents = 0 };
-            var n: usize = 1;
-
-            // The redis fd, when present, sits right after the listener.
-            var redis_pi: i32 = -1;
-            if (g.redis_fd >= 0) {
-                var ev: i16 = 0;
-                switch (g.redis_state) {
-                    .connecting => ev = posix.POLL.OUT,
-                    .ready => {
-                        ev = posix.POLL.IN;
-                        if (g.redis_out_len > 0) ev |= posix.POLL.OUT;
-                    },
-                    .disconnected => {},
-                }
-                if (ev != 0) {
-                    pfds[n] = .{ .fd = g.redis_fd, .events = ev, .revents = 0 };
-                    redis_pi = @intCast(n);
+        const have_buf = g.pool_top > 0;
+        for (g.active[0..g.n_active]) |idx| {
+            const c = &g.conns[idx];
+            switch (c.state) {
+                .free, .awaiting_route => {}, // awaiting_route waits on redis, no fds of its own
+                .handshake => {
+                    pfds[n] = .{ .fd = c.cli, .events = posix.POLL.IN, .revents = 0 };
+                    owner[n] = c;
+                    is_gs[n] = false;
                     n += 1;
-                }
-            }
-
-            const have_buf = g.pool_top > 0;
-            for (g.active[0..g.n_active]) |idx| {
-                const c = &g.conns[idx];
-                switch (c.state) {
-                    .free, .awaiting_route => {}, // awaiting_route waits on redis, no fds of its own
-                    .handshake => {
-                        if (c.c2g >= 0 or have_buf) {
-                            pfds[n] = .{ .fd = c.cli, .events = posix.POLL.IN, .revents = 0 };
-                            owner[n] = c;
-                            is_gs[n] = false;
-                            n += 1;
-                        }
-                    },
-                    .connecting => {
-                        pfds[n] = .{ .fd = c.gs, .events = posix.POLL.OUT, .revents = 0 };
+                },
+                .connecting => {
+                    pfds[n] = .{ .fd = c.gs, .events = posix.POLL.OUT, .revents = 0 };
+                    owner[n] = c;
+                    is_gs[n] = true;
+                    n += 1;
+                },
+                .open => {
+                    var cev: i16 = 0;
+                    // No client read until the logon is replayed: its bytes must reach the GS first.
+                    if (!c.cli_eof and c.c2g < 0 and !c.logonPending() and have_buf) cev |= posix.POLL.IN;
+                    if (c.g2c >= 0 and c.g2c_off < c.g2c_len) cev |= posix.POLL.OUT;
+                    if (cev != 0) {
+                        pfds[n] = .{ .fd = c.cli, .events = cev, .revents = 0 };
+                        owner[n] = c;
+                        is_gs[n] = false;
+                        n += 1;
+                    }
+                    var gev: i16 = 0;
+                    if (!c.gs_eof and c.g2c < 0 and have_buf) gev |= posix.POLL.IN;
+                    if ((c.c2g >= 0 and c.c2g_off < c.c2g_len) or c.logonPending()) gev |= posix.POLL.OUT;
+                    if (gev != 0) {
+                        pfds[n] = .{ .fd = c.gs, .events = gev, .revents = 0 };
                         owner[n] = c;
                         is_gs[n] = true;
                         n += 1;
-                    },
-                    .open => {
-                        var cev: i16 = 0;
-                        if (!c.cli_eof and c.c2g < 0 and have_buf) cev |= posix.POLL.IN;
-                        if (c.g2c >= 0 and c.g2c_off < c.g2c_len) cev |= posix.POLL.OUT;
-                        if (cev != 0) {
-                            pfds[n] = .{ .fd = c.cli, .events = cev, .revents = 0 };
-                            owner[n] = c;
-                            is_gs[n] = false;
-                            n += 1;
-                        }
-                        var gev: i16 = 0;
-                        if (!c.gs_eof and c.g2c < 0 and have_buf) gev |= posix.POLL.IN;
-                        if (c.c2g >= 0 and c.c2g_off < c.c2g_len) gev |= posix.POLL.OUT;
-                        if (gev != 0) {
-                            pfds[n] = .{ .fd = c.gs, .events = gev, .revents = 0 };
-                            owner[n] = c;
-                            is_gs[n] = true;
-                            n += 1;
-                        }
-                    },
-                }
+                    }
+                },
             }
-
-            // Block until activity. Redis ready → sleep indefinitely (0% CPU). Otherwise wake
-            // exactly at the next reconnect deadline (so we retry without spinning).
-            const timeout: c_int = if (g.redis_state == .ready) -1 else blk: {
-                const wait = g.redis_retry_at - nowMs();
-                break :blk if (wait <= 0) REDIS_RECONNECT_MS else @intCast(@min(wait, REDIS_RECONNECT_MS));
-            };
-            const ready = poll(&pfds, @intCast(n), timeout);
-            if (ready <= 0) continue;
-
-            var remaining: usize = @intCast(ready);
-            if (pfds[0].revents != 0) {
-                g.acceptNew(listen_fd);
-                remaining -= 1;
-            }
-            if (redis_pi >= 0 and pfds[@intCast(redis_pi)].revents != 0) {
-                g.serviceRedis(pfds[@intCast(redis_pi)].revents);
-                remaining -= 1;
-            }
-
-            var i: usize = 1;
-            while (i < n and remaining > 0) : (i += 1) {
-                if (@as(i32, @intCast(i)) == redis_pi) continue;
-                const re = pfds[i].revents;
-                if (re == 0) continue;
-                remaining -= 1;
-                const c = owner[i];
-                if (c.state == .free) continue;
-                switch (c.state) {
-                    .handshake => g.serviceHandshake(c, re),
-                    .connecting => g.serviceConnecting(c, re),
-                    .open => g.serviceOpen(c, is_gs[i], re),
-                    .free, .awaiting_route => {},
-                }
-            }
-
-            g.compactClosed();
         }
+
+        // Block until activity or the nearest timer. Redis ready and nothing on a clock:
+        // sleep indefinitely (0% CPU). Otherwise wake at the next redis reconnect, connection
+        // deadline or listener resume (so each fires without spinning).
+        if (g.redis_state != .ready) {
+            const wait = g.redis_retry_at - now;
+            wake = @min(wake, now + if (wait <= 0) REDIS_RECONNECT_MS else @min(wait, REDIS_RECONNECT_MS));
+        }
+        var timeout: c_int = if (wake == std.math.maxInt(i64)) -1 else @intCast(std.math.clamp(wake - now, 0, std.math.maxInt(c_int)));
+        if (max_wait_ms >= 0 and (timeout < 0 or timeout > max_wait_ms)) timeout = max_wait_ms;
+        const ready = poll(&pfds, @intCast(n), timeout);
+        if (ready <= 0) return;
+
+        var remaining: usize = @intCast(ready);
+        if (pfds[0].revents != 0) {
+            g.acceptNew(listen_fd);
+            remaining -= 1;
+        }
+        if (redis_pi >= 0 and pfds[@intCast(redis_pi)].revents != 0) {
+            g.serviceRedis(pfds[@intCast(redis_pi)].revents);
+            remaining -= 1;
+        }
+
+        var i: usize = 1;
+        while (i < n and remaining > 0) : (i += 1) {
+            if (@as(i32, @intCast(i)) == redis_pi) continue;
+            const re = pfds[i].revents;
+            if (re == 0) continue;
+            remaining -= 1;
+            const c = owner[i];
+            if (c.state == .free) continue;
+            switch (c.state) {
+                .handshake => g.serviceHandshake(c, re),
+                .connecting => g.serviceConnecting(c, re),
+                .open => g.serviceOpen(c, is_gs[i], re),
+                .free, .awaiting_route => {},
+            }
+        }
+
+        g.compactClosed();
     }
 
     fn acceptNew(g: *Gateway, listen_fd: c_int) void {
         while (true) {
             const cfd = accept(listen_fd, null, null);
             if (cfd < 0) {
+                // Out of fds (or kernel memory): the connection stays in the backlog and the
+                // listener stays readable. Stop polling it for a while rather than spin; the
+                // deadlines free fds meanwhile. Logged once per episode, not once per retry.
+                const e = lastErrno();
+                if (e == EMFILE or e == ENFILE or e == ENOBUFS or e == ENOMEM) {
+                    g.accept_paused_until = nowMs() + g.accept_backoff_ms;
+                    if (!g.accept_starved)
+                        log.line("d2ingress", "accept failed: out of fds or socket memory (errno {d}, {d} connections) - pausing accepts", .{ e, g.n_active });
+                    g.accept_starved = true;
+                }
                 return;
+            }
+            if (g.accept_starved) {
+                log.line("d2ingress", "accepting again ({d} connections)", .{g.n_active});
+                g.accept_starved = false;
             }
             if (!setNonBlock(cfd)) {
                 _ = close(cfd);
                 continue;
             }
             const c = g.allocConn() orelse {
-                log.line("d2ingress", "connection table full ({d}) — dropping", .{MAX_CONN});
+                if (!g.table_full)
+                    log.line("d2ingress", "connection table full ({d}) - dropping new connections", .{g.conn_cap});
+                g.table_full = true;
                 _ = close(cfd);
                 continue;
             };
+            g.table_full = false;
             c.state = .handshake;
             c.cli = cfd;
+            c.deadline = nowMs() + g.setup_ms;
+            setKeepAlive(cfd);
             // The client waits for a connection-established (0xAF) packet promptly after connect
             // or it never advances; the gateway can't reach the GS yet (needs the GAMELOGON token
             // to route), so it speaks for the GS and sends one now. We send 0xAF00: the client's
@@ -658,25 +803,15 @@ const Gateway = struct {
         }
     }
 
-    /// Accumulate the client's first bytes (in a pooled c2g buffer) until we can read the
-    /// GAMELOGON token, then fire an ASYNC redis GET and park in .awaiting_route.
+    /// Accumulate the client's first bytes (in the Conn's own `logon`, never a pool buffer) until
+    /// we can read the GAMELOGON token, then fire an ASYNC redis GET and park in .awaiting_route.
     fn serviceHandshake(g: *Gateway, c: *Conn, re: i16) void {
         if (re & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL) != 0 and re & posix.POLL.IN == 0) {
             g.closeConn(c);
             return;
         }
-        if (c.c2g < 0) {
-            const bi = g.poolAcquire() orelse return;
-            c.c2g = bi;
-            c.c2g_off = 0;
-            c.c2g_len = 0;
-        }
-        const bi: u16 = @intCast(c.c2g);
-        if (c.c2g_len >= BUF_SZ) {
-            g.closeConn(c);
-            return;
-        }
-        const tail = g.pool[bi][c.c2g_len..];
+        // Reads stop at MIN_LOGON_BYTES (< LOGON_CAP), so there is always room here.
+        const tail = c.logon[c.logon_len..];
         const got = read(c.cli, tail.ptr, tail.len);
         if (got == 0) {
             g.closeConn(c);
@@ -687,18 +822,18 @@ const Gateway = struct {
             g.closeConn(c);
             return;
         }
-        const before: u32 = c.c2g_len;
-        c.c2g_len += @intCast(got);
+        const before = c.logon_len;
+        c.logon_len += @intCast(got);
         c.c2g_bytes += @intCast(got);
-        if (trace) log.hexdump("d2ingress C->GS (logon)", g.pool[bi][before..c.c2g_len]);
-        if (c.c2g_len < MIN_LOGON_BYTES) return;
+        if (trace) log.hexdump("d2ingress C->GS (logon)", c.logon[before..c.logon_len]);
+        if (c.logon_len < MIN_LOGON_BYTES) return;
 
-        if (g.pool[bi][0] != GAMELOGON_ID) {
-            log.line("d2ingress", "first packet id 0x{x:0>2} != GAMELOGON 0x68 — dropping", .{g.pool[bi][0]});
+        if (c.logon[0] != GAMELOGON_ID) {
+            log.line("d2ingress", "first packet id 0x{x:0>2} != GAMELOGON 0x68 - dropping", .{c.logon[0]});
             g.closeConn(c);
             return;
         }
-        const token = std.mem.readInt(u16, g.pool[bi][TOKEN_OFFSET..][0..2], .little);
+        const token = std.mem.readInt(u16, c.logon[TOKEN_OFFSET..][0..2], .little);
         // Async: pipeline the GET; the reply (a later poll wake on the redis fd) finishes the
         // setup in applyReply. The loop serves everyone else meanwhile.
         if (!g.redisRequestRoute(c, token)) {
@@ -725,11 +860,14 @@ const Gateway = struct {
             return;
         }
         c.state = .open;
+        c.deadline = 0; // set up: no clock until a side EOFs
     }
 
     fn serviceOpen(g: *Gateway, c: *Conn, gs_side: bool, re: i16) void {
         if (gs_side) {
-            if (re & posix.POLL.OUT != 0) g.flush(c.gs, &c.c2g, &c.c2g_off, &c.c2g_len, &c.gs_eof);
+            if (re & posix.POLL.OUT != 0) {
+                if (c.logonPending()) c.flushLogon() else g.flush(c.gs, &c.c2g, &c.c2g_off, &c.c2g_len, &c.gs_eof);
+            }
             // First GS read carries the leading 0xAF greeting that d2ingress must strip (see
             // stripGsGreeting); every read after that is a verbatim splice.
             if (re & posix.POLL.IN != 0) {
@@ -859,11 +997,27 @@ const Gateway = struct {
     }
 
     fn propagateEofAndMaybeClose(g: *Gateway, c: *Conn) void {
-        if (c.cli_eof and c.c2g < 0) _ = shutdown(c.gs, 1);
+        const c2g_idle = c.c2g < 0 and !c.logonPending();
+        if (c.cli_eof and c2g_idle) _ = shutdown(c.gs, 1);
         if (c.gs_eof and c.g2c < 0) _ = shutdown(c.cli, 1);
-        const c2g_done = c.cli_eof and c.c2g < 0;
+        const c2g_done = c.cli_eof and c2g_idle;
         const g2c_done = c.gs_eof and c.g2c < 0;
-        if (c2g_done and g2c_done) g.closeConn(c);
+        if (c2g_done and g2c_done) {
+            g.closeConn(c);
+            return;
+        }
+        // One side is gone. The other gets drain_ms to flush and send its own FIN; after that
+        // expireDeadlines closes both fds. Waiting on the peer's FIN alone leaked the pair
+        // forever whenever that FIN never came. The clock starts at the EOF, not after the
+        // flush, so a parked write the peer never drains is bounded by the same window.
+        // A parked pool buffer with both sides up gets stall_ms to drain (see STALL_MS); a
+        // drained one clears the clock. The drain window above takes over once a side EOFs.
+        if (c.cli_eof or c.gs_eof) {
+            const drain_at = nowMs() + g.drain_ms;
+            if (c.deadline == 0 or c.deadline > drain_at) c.deadline = drain_at;
+        } else if (c.c2g >= 0 or c.g2c >= 0) {
+            if (c.deadline == 0) c.deadline = nowMs() + g.stall_ms;
+        } else c.deadline = 0;
     }
 };
 
@@ -922,10 +1076,431 @@ test "parseReply: returns null until a full reply has arrived" {
     try t.expectEqual(@as(?ParsedReply, null), parseReply("$10\r\n" ++ [_]u8{ 1, 2, 3 })); // payload partial
 }
 
+// Loop tests: a real Gateway on loopback with a stand-in redis and GS, driven one step() at a
+// time. The clocks are cut to milliseconds; what each test asserts is that a slot is (or is not)
+// freed, which is the thing that ran the production gateway out of fds.
+extern "c" fn getsockname(fd: c_int, addr: *anyopaque, len: *c_uint) c_int;
+
+const TestRig = struct {
+    g: *Gateway,
+    lfd: c_int,
+    port: u16,
+    redis_lfd: c_int,
+    redis_fd: c_int = -1, // the stand-in redis's end of the gateway's redis connection
+    gs_lfd: c_int,
+    gs_port: u16,
+    unanswered: usize = 0,
+
+    const LOOPBACK = [4]u8{ 127, 0, 0, 1 };
+    const WAIT_MS: i64 = 2000; // ceiling for anything that should happen "at once"
+
+    fn localPort(fd: c_int) u16 {
+        var addr = std.mem.zeroes(posix.sockaddr.in);
+        var len: c_uint = @sizeOf(posix.sockaddr.in);
+        _ = getsockname(fd, &addr, &len);
+        return std.mem.bigToNative(u16, addr.port);
+    }
+
+    fn init() !TestRig {
+        const g = try std.testing.allocator.create(Gateway);
+        g.* = .{};
+        g.init();
+        g.setup_ms = 150;
+        g.drain_ms = 150;
+        g.stall_ms = 150;
+        g.accept_backoff_ms = 100;
+        const lfd = try listenTcp("127.0.0.1", 0);
+        const redis_lfd = try listenTcp("127.0.0.1", 0);
+        const gs_lfd = try listenTcp("127.0.0.1", 0);
+        g.redis_ip = LOOPBACK;
+        g.redis_port = localPort(redis_lfd);
+        return .{ .g = g, .lfd = lfd, .port = localPort(lfd), .redis_lfd = redis_lfd, .gs_lfd = gs_lfd, .gs_port = localPort(gs_lfd) };
+    }
+
+    fn deinit(r: *TestRig) void {
+        r.g.redisDrop();
+        for (r.g.active[0..r.g.n_active]) |idx| {
+            if (r.g.conns[idx].state != .free) r.g.closeConn(&r.g.conns[idx]);
+        }
+        for ([_]c_int{ r.lfd, r.redis_lfd, r.redis_fd, r.gs_lfd }) |fd| {
+            if (fd >= 0) _ = close(fd);
+        }
+        std.testing.allocator.destroy(r.g);
+    }
+
+    fn tick(r: *TestRig) void {
+        r.g.step(r.lfd, 5);
+    }
+
+    /// Run the loop for `ms`, whatever happens.
+    fn idle(r: *TestRig, ms: i64) void {
+        const end = nowMs() + ms;
+        while (nowMs() < end) r.tick();
+    }
+
+    /// Run the loop until `n_active` reaches `want` (after compaction), or fail.
+    fn untilActive(r: *TestRig, want: usize, ms: i64) !void {
+        const end = nowMs() + ms;
+        while (nowMs() < end) {
+            r.tick();
+            r.g.compactClosed();
+            if (r.g.n_active == want) return;
+        }
+        return error.TimedOut;
+    }
+
+    fn acceptOn(r: *TestRig, lfd: c_int) !c_int {
+        const end = nowMs() + WAIT_MS;
+        while (nowMs() < end) {
+            const fd = accept(lfd, null, null);
+            if (fd >= 0) {
+                _ = setNonBlock(fd);
+                return fd;
+            }
+            r.tick();
+        }
+        return error.TimedOut;
+    }
+
+    /// Read what arrives on `fd` while the loop runs: >0 bytes, 0 on EOF, error on timeout.
+    fn recv(r: *TestRig, fd: c_int, buf: []u8) !usize {
+        const end = nowMs() + WAIT_MS;
+        while (nowMs() < end) {
+            const got = read(fd, buf.ptr, buf.len);
+            if (got >= 0) return @intCast(got);
+            if (lastErrno() != EAGAIN) return 0; // reset counts as closed
+            r.tick();
+        }
+        return error.TimedOut;
+    }
+
+    fn send(fd: c_int, bytes: []const u8) !void {
+        if (write(fd, bytes.ptr, bytes.len) != @as(isize, @intCast(bytes.len))) return error.ShortWrite;
+    }
+
+    fn dialGateway(r: *TestRig) !c_int {
+        const d = dialNonBlock(LOOPBACK, r.port) orelse return error.DialFailed;
+        return d.fd;
+    }
+
+    /// Answer the next `1 + unanswered` GETs with a route to `ip:port` (`unanswered` counts GETs
+    /// a test deliberately left hanging; they are answered first, as redis would).
+    fn answerRoutes(r: *TestRig, ip: [4]u8, port: u16) !void {
+        if (r.redis_fd < 0) r.redis_fd = try r.acceptOn(r.redis_lfd);
+        const want = 1 + r.unanswered;
+        r.unanswered = 0;
+        var buf: [512]u8 = undefined;
+        var have: usize = 0;
+        while (std.mem.count(u8, buf[0..have], "\r\n") < want) have += try r.recv(r.redis_fd, buf[have..]);
+        var reply: [17]u8 = undefined;
+        @memcpy(reply[0..5], "$10\r\n");
+        @memcpy(reply[5..9], &ip);
+        std.mem.writeInt(u16, reply[9..11], port, .little);
+        std.mem.writeInt(u32, reply[11..15], 7, .little); // GS gameid
+        @memcpy(reply[15..17], "\r\n");
+        for (0..want) |_| try send(r.redis_fd, &reply);
+    }
+
+    /// Client sends GAMELOGON and waits for its GET to reach the stand-in redis.
+    fn logon(r: *TestRig, cli: c_int) !void {
+        var af: [2]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 2), try r.recv(cli, &af));
+        try std.testing.expectEqualSlices(u8, &.{ 0xAF, 0x00 }, &af);
+        try send(cli, &.{ GAMELOGON_ID, 1, 2, 3, 4, 0x34, 0x12, 0xEE });
+    }
+
+    const Session = struct { cli: c_int, gs: c_int, conn: *Conn };
+
+    /// A fully spliced session: client -> gateway -> redis route -> GS, greeting stripped.
+    fn openSession(r: *TestRig) !Session {
+        const cli = try r.dialGateway();
+        try r.logon(cli);
+        try r.answerRoutes(LOOPBACK, r.gs_port);
+        const gs = try r.acceptOn(r.gs_lfd);
+        var logon_buf: [16]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 8), try r.recv(gs, &logon_buf));
+        try std.testing.expectEqual(@as(u16, 7), std.mem.readInt(u16, logon_buf[TOKEN_OFFSET..][0..2], .little));
+        try send(gs, &.{ 0xAF, 0x00 }); // the engine's greeting, which the gateway eats
+        var conn: ?*Conn = null;
+        for (r.g.active[0..r.g.n_active]) |idx| {
+            if (r.g.conns[idx].state == .open) conn = &r.g.conns[idx];
+        }
+        return .{ .cli = cli, .gs = gs, .conn = conn orelse return error.NotOpen };
+    }
+};
+
+test "loop: GS hangs up, client never sends its FIN - both fds are closed after the drain" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    try TestRig.send(s.gs, "bye");
+    _ = close(s.gs);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), try r.recv(s.cli, &buf)); // the GS's last bytes arrive
+    try std.testing.expectEqualSlices(u8, "bye", buf[0..3]);
+    try std.testing.expectEqual(@as(usize, 0), try r.recv(s.cli, &buf)); // then the gateway's FIN
+    // The client keeps its socket open and says nothing: the slot must still go.
+    try r.untilActive(0, r.g.drain_ms * 4);
+}
+
+test "loop: client half-closes, GS stays silent - both fds are closed after the drain" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+    _ = shutdown(s.cli, 1);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try r.recv(s.gs, &buf)); // FIN forwarded to the GS
+    try r.untilActive(0, r.g.drain_ms * 4);
+}
+
+test "loop: an idle session where neither side has EOF'd outlives every deadline" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+    r.idle(3 * @max(r.g.setup_ms, r.g.drain_ms));
+    try std.testing.expectEqual(@as(usize, 1), r.g.n_active);
+    try std.testing.expectEqual(State.open, s.conn.state);
+    try std.testing.expectEqual(@as(i64, 0), s.conn.deadline);
+    var buf: [8]u8 = undefined;
+    try TestRig.send(s.gs, "ping");
+    try std.testing.expectEqual(@as(usize, 4), try r.recv(s.cli, &buf));
+    try TestRig.send(s.cli, "pong");
+    try std.testing.expectEqual(@as(usize, 4), try r.recv(s.gs, &buf));
+    try std.testing.expectEqualSlices(u8, "pong", buf[0..4]);
+}
+
+test "loop: a connection that never sends GAMELOGON is dropped after setup_ms" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const idle_cli = try r.dialGateway(); // says nothing at all
+    defer _ = close(idle_cli);
+    const partial_cli = try r.dialGateway(); // says too little to route
+    defer _ = close(partial_cli);
+    try r.untilActive(2, TestRig.WAIT_MS);
+    try TestRig.send(partial_cli, &.{ GAMELOGON_ID, 1, 2 });
+    r.idle(20);
+    try std.testing.expectEqual(@as(u8, 3), r.g.conns[r.g.active[1]].logon_len); // held in the Conn
+    try r.untilActive(0, r.g.setup_ms * 4);
+    try std.testing.expectEqual(POOL_N, r.g.pool_top);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), try r.recv(idle_cli, &buf)); // the 0xAF00 it was sent
+    try std.testing.expectEqual(@as(usize, 0), try r.recv(idle_cli, &buf)); // then closed
+}
+
+test "loop: a pool's worth of stalled handshakes cannot freeze an established session" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    r.g.setup_ms = 60_000; // the stalls must outlast the test, as they would a 15 s window
+    _ = raiseFdLimit(); // both ends of every stalled connection live in this process
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+
+    // More one-byte handshakes than the pool has buffers, each left hanging.
+    const n_stall = POOL_N + 8;
+    var stalled: [n_stall]c_int = undefined;
+    var n_open: usize = 0;
+    defer for (stalled[0..n_open]) |fd| {
+        _ = close(fd);
+    };
+    for (&stalled) |*fd| {
+        fd.* = try r.dialGateway();
+        n_open += 1;
+        try r.untilActive(n_open + 1, TestRig.WAIT_MS);
+    }
+    for (stalled) |fd| try TestRig.send(fd, &.{GAMELOGON_ID});
+    r.idle(50);
+    try std.testing.expectEqual(@as(usize, n_stall + 1), r.g.n_active);
+    try std.testing.expectEqual(POOL_N, r.g.pool_top);
+
+    // The session still splices both ways, more than one buffer's worth each.
+    var big: [3 * BUF_SZ]u8 = undefined;
+    for (&big, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    var buf: [3 * BUF_SZ]u8 = undefined;
+    for ([_][2]c_int{ .{ s.gs, s.cli }, .{ s.cli, s.gs } }) |pair| {
+        try TestRig.send(pair[0], &big);
+        var have: usize = 0;
+        while (have < big.len) {
+            const got = try r.recv(pair[1], buf[have..]);
+            try std.testing.expect(got > 0);
+            have += got;
+        }
+        try std.testing.expectEqualSlices(u8, &big, buf[0..have]);
+    }
+}
+
+test "loop: a client that stops reading loses its session after stall_ms, not before it drains" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+    var chunk: [BUF_SZ]u8 = undefined;
+    @memset(&chunk, 0x5A);
+    var sink: [64 * 1024]u8 = undefined;
+
+    // Fill the client's socket until the gateway has to park GS->client bytes in a pool buffer.
+    const fill = struct {
+        fn untilParked(rig: *TestRig, conn: *Conn, gs: c_int, bytes: []const u8) !void {
+            const end = nowMs() + 10 * TestRig.WAIT_MS;
+            while (conn.g2c < 0) {
+                if (nowMs() > end) return error.TimedOut;
+                _ = write(gs, bytes.ptr, bytes.len);
+                rig.tick();
+            }
+        }
+    }.untilParked;
+    r.g.stall_ms = 10 * TestRig.WAIT_MS; // room to drain the first time round
+    try fill(&r, s.conn, s.gs, &chunk);
+    try std.testing.expect(s.conn.deadline != 0);
+
+    // The client drains everything: the parked buffer goes back and the clock is cleared.
+    var quiet: usize = 0;
+    while (quiet < 20) {
+        if (read(s.cli, &sink, sink.len) > 0) quiet = 0 else quiet += 1;
+        r.tick();
+    }
+    try std.testing.expectEqual(State.open, s.conn.state);
+    try std.testing.expectEqual(@as(i64, 0), s.conn.deadline);
+    try std.testing.expectEqual(POOL_N, r.g.pool_top);
+
+    // Parked again and never drained: the session goes and its buffer with it.
+    r.g.stall_ms = 150;
+    try fill(&r, s.conn, s.gs, &chunk);
+    try r.untilActive(0, r.g.stall_ms * 4);
+    try std.testing.expectEqual(POOL_N, r.g.pool_top);
+}
+
+test "loop: a route lookup redis never answers is dropped, and its late reply is discarded" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const stuck = try r.dialGateway();
+    defer _ = close(stuck);
+    try r.logon(stuck);
+    r.idle(20);
+    try std.testing.expectEqual(State.awaiting_route, r.g.conns[r.g.active[0]].state);
+    try r.untilActive(0, r.g.setup_ms * 4);
+    // The stuck GET is still first in line; answering both must route only the live one.
+    r.unanswered = 1;
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+    try std.testing.expectEqual(@as(usize, 1), r.g.n_active);
+}
+
+test "loop: a GS dial that never completes is dropped after setup_ms" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const cli = try r.dialGateway();
+    defer _ = close(cli);
+    try r.logon(cli);
+    try r.answerRoutes(.{ 192, 0, 2, 1 }, 4000); // TEST-NET-1: the SYN goes nowhere
+    try r.untilActive(0, r.g.setup_ms * 4);
+}
+
+test "loop: both legs of a session get TCP keepalive" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    const s = try r.openSession();
+    defer _ = close(s.cli);
+    defer _ = close(s.gs);
+    for ([_]c_int{ s.conn.cli, s.conn.gs }) |fd| {
+        var on: c_int = 0;
+        var len: c_uint = @sizeOf(c_int);
+        try std.testing.expectEqual(@as(c_int, 0), getsockopt(fd, posix.SOL.SOCKET, posix.SO.KEEPALIVE, &on, &len));
+        try std.testing.expect(on != 0);
+    }
+}
+
+test "loop: a full table closes the excess accept and keeps the rest" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    r.g.conn_cap = 1;
+    const a = try r.dialGateway();
+    defer _ = close(a);
+    try r.untilActive(1, TestRig.WAIT_MS);
+    const b = try r.dialGateway();
+    defer _ = close(b);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try r.recv(b, &buf)); // closed unanswered
+    try std.testing.expectEqual(@as(usize, 1), r.g.n_active);
+}
+
+test "loop: out of fds on accept parks the listener instead of spinning" {
+    var r = try TestRig.init();
+    defer r.deinit();
+    r.idle(20); // let the redis dial settle so it is not what runs out of fds
+    r.redis_fd = try r.acceptOn(r.redis_lfd);
+    const cli = try r.dialGateway(); // queued in the listener's backlog
+    defer _ = close(cli);
+
+    // Squeeze RLIMIT_NOFILE down to the fds already open, so the gateway's accept() hits EMFILE.
+    const saved = try posix.getrlimit(.NOFILE);
+    defer posix.setrlimit(.NOFILE, saved) catch {};
+    const probe = socket(posix.AF.INET, posix.SOCK.STREAM, 0); // the lowest free fd
+    try std.testing.expect(probe >= 0);
+    _ = close(probe);
+    try posix.setrlimit(.NOFILE, .{ .cur = @intCast(probe), .max = saved.max });
+
+    r.g.step(r.lfd, 50);
+    try std.testing.expect(r.g.accept_starved);
+    try std.testing.expectEqual(@as(usize, 0), r.g.n_active);
+    // The backlog is still there and the listener still readable; the next turn must sleep.
+    const t0 = nowMs();
+    r.g.step(r.lfd, 50);
+    try std.testing.expect(nowMs() - t0 >= 30);
+
+    // fds come back: the parked listener resumes and takes the waiting connection.
+    try posix.setrlimit(.NOFILE, saved);
+    // Linux leaves the refused connection queued (which is what made the old loop spin) and the
+    // resumed listener takes it; darwin drops it at the failed accept, so dial a fresh one there.
+    var late: c_int = -1;
+    defer if (late >= 0) {
+        _ = close(late);
+    };
+    if (!is_linux) late = try r.dialGateway();
+    try r.untilActive(1, TestRig.WAIT_MS);
+    try std.testing.expect(!r.g.accept_starved);
+}
+
+/// How many connections an fd limit can hold: two fds each once FD_RESERVE is set aside, never
+/// more than the table. Capping the table here makes a flood hit "table full" (accept, close,
+/// carry on) instead of EMFILE, which stalls every accept behind it.
+fn connCapFor(fd_limit: u64) usize {
+    if (fd_limit < FD_RESERVE + 2) return 1;
+    return @intCast(@min(MAX_CONN, (fd_limit - FD_RESERVE) / 2));
+}
+
+/// Raise the soft RLIMIT_NOFILE to what a full table needs, as far as the hard limit allows (a
+/// container's soft default is 1024 - half a table). Returns the soft limit then in force.
+fn raiseFdLimit() u64 {
+    const want: u64 = MAX_CONN * 2 + FD_RESERVE;
+    const lim = posix.getrlimit(.NOFILE) catch return 1024;
+    if (lim.cur >= want) return lim.cur;
+    const cur = @min(want, lim.max);
+    if (cur <= lim.cur) return lim.cur;
+    posix.setrlimit(.NOFILE, .{ .cur = cur, .max = lim.max }) catch return lim.cur;
+    return cur;
+}
+
+test "connCapFor: the table bound comes before the fd limit" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, (1024 - FD_RESERVE) / 2), connCapFor(1024)); // docker's soft default
+    try t.expectEqual(MAX_CONN, connCapFor(MAX_CONN * 2 + FD_RESERVE)); // exactly a full table
+    try t.expectEqual(MAX_CONN, connCapFor(1 << 20));
+    try t.expectEqual(@as(usize, 1), connCapFor(8)); // absurdly low: still serve one
+    for ([_]u64{ 64, 256, 1024, 2048, 4096 }) |lim| try t.expect(connCapFor(lim) * 2 + FD_RESERVE <= @max(lim, FD_RESERVE + 2));
+}
+
 pub fn main() !void {
     const cfg = config.fromEnv();
     log.json = cfg.log_json;
-    trace = getenv("REALMD_INGRESS_TRACE") != null;
+    trace = infra.config.envFlag("REALMD_INGRESS_TRACE");
     if (trace) log.line("d2ingress", "REALMD_INGRESS_TRACE on — hexdumping spliced traffic", .{});
 
     // Resolve the redis host once (blocking, startup only). cfg.redis_addr is "host:port".
@@ -946,7 +1521,11 @@ pub fn main() !void {
     };
 
     const listen_fd = try listenTcp(cfg.bind, cfg.ingress_port);
-    log.line("d2ingress", "d2ingress listening on {s}:{d} (poll loop, redis {d}.{d}.{d}.{d}:{d}, conns={d}, pool={d}x{d})", .{ cfg.bind, cfg.ingress_port, redis_ip[0], redis_ip[1], redis_ip[2], redis_ip[3], rport, MAX_CONN, POOL_N, BUF_SZ });
+    const fd_limit = raiseFdLimit();
+    const conn_cap = connCapFor(fd_limit);
+    log.line("d2ingress", "d2ingress listening on {s}:{d} (poll loop, redis {d}.{d}.{d}.{d}:{d}, conns={d}, fd limit={d}, pool={d}x{d})", .{ cfg.bind, cfg.ingress_port, redis_ip[0], redis_ip[1], redis_ip[2], redis_ip[3], rport, conn_cap, fd_limit, POOL_N, BUF_SZ });
+    if (conn_cap < MAX_CONN)
+        log.line("d2ingress", "fd limit {d} holds only {d} of {d} connections - raise the hard RLIMIT_NOFILE for more", .{ fd_limit, conn_cap, MAX_CONN });
 
     // The whole gateway lives here, in main()'s frame — no globals, no heap. `.{}` applies
     // the field defaults (redis_fd=-1, redis_state=.disconnected, all counters 0; the big
@@ -955,5 +1534,6 @@ pub fn main() !void {
     gw.init();
     gw.redis_ip = redis_ip;
     gw.redis_port = rport;
+    gw.conn_cap = conn_cap;
     gw.run(listen_fd);
 }

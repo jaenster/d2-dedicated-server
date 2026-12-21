@@ -123,6 +123,9 @@ pub const AccountFlags = struct {
     /// second it lifts, which the caller compares against its own clock (a lapsed ban is left in
     /// place rather than swept, so the listing can still say who was banned and why).
     ban_until: ?i64 = null,
+    /// Whether the account has a password at all. One without (made by a permissive realm, or
+    /// seeded without one) cannot log on to a strict realm until an operator sets one.
+    password: bool = false,
 };
 
 pub fn accountFlags(name: []const u8, reason_out: []u8, reason_len: *usize) ?AccountFlags {
@@ -130,7 +133,7 @@ pub fn accountFlags(name: []const u8, reason_out: []u8, reason_len: *usize) ?Acc
     var nb: [64]u8 = undefined;
     const a = sanitize(name, &nb) orelse return null;
     const p = ensurePool() orelse return null;
-    var row = (p.row("select is_admin, chat_op, ban_until, ban_reason from accounts where name = $1", .{a}) catch return null) orelse return null;
+    var row = (p.row("select is_admin, chat_op, ban_until, ban_reason, pwhash is not null from accounts where name = $1", .{a}) catch return null) orelse return null;
     defer row.deinit() catch {};
     const reason = row.get([]const u8, 3) catch "";
     const n = @min(reason.len, reason_out.len);
@@ -140,6 +143,7 @@ pub fn accountFlags(name: []const u8, reason_out: []u8, reason_len: *usize) ?Acc
         .admin = row.get(bool, 0) catch false,
         .chat_op = row.get(bool, 1) catch false,
         .ban_until = row.get(?i64, 2) catch null,
+        .password = row.get(bool, 4) catch false,
     };
 }
 

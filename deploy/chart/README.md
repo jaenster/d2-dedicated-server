@@ -154,7 +154,7 @@ rolls back via git).
 | `redis.enabled=false` | skip in-cluster Redis (supply an external `realmd-redis:6379`) |
 | `d2ingress.enabled=false` | skip the gateway |
 | `gameServerNative.enabled=true` | additionally run the wine-free GS (`d2gs:1.14d-native`, data baked in like every other tag) |
-| `permissiveAuth=true` | auto-register unknown accounts password-less instead of rejecting them (test realms) |
+| `permissiveAuth=true` | auto-register unknown accounts password-less instead of rejecting them, and let password-less accounts in with any password (test realms) |
 | `gameServer.gameFiles.enabled=true` | mount the RWX `d2-gamefiles` PVC over `/game`, replacing the install baked into the image |
 | `images.gs.tag=<engine>` | serve a different engine — any tag the pipeline publishes (`1.06b` … `1.13c`, `1.14d`, `1.14d-native`) |
 | `realmd.recreate=true` | force `strategy: Recreate` (not needed any more; RollingUpdate is the default) |

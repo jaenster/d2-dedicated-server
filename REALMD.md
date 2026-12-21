@@ -55,6 +55,12 @@ to it. See [`docs/redis.md`](docs/redis.md).
 | `REALMD_PRE109_GAME_EDGE` | off | the embedded edge also serves 1.07-1.09 clients: it notes each address's engine at create/join, greets those `a7 01` and accepts their 0x65 logon. Off, the edge is byte for byte as for 1.10+ only. d2ingress does not do this (it always greets `af00`) |
 | `REALMD_LOG_JSON` | off | structured JSON logs to stdout (for Loki) |
 | `REALMD_CAPTURE` | off | hexdump raw bytes instead of speaking the protocol |
+| `REALMD_PERMISSIVE_AUTH` | off | test realms only: an unknown name auto-registers without a password, and an account without a password takes any password. Off (strict), both are refused |
+
+Switches (every on/off variable above, plus `REALMD_SHARED`, `REALMD_REQUIRE_GS`, `REALMD_TRACE`,
+`REALMD_MODERN_CHALLENGE`, `REALMD_INGRESS_TRACE` and an extension's `flag`) are off when unset,
+empty, `0`, `false` or `no` (any case), and on for anything else. realmd logs the auth switches it
+actually read at startup (`auth: permissive_auth=...`).
 
 Clients before 1.10 (1.07, 1.08 and a genuine 1.09, version byte 9 or lower) are told to version
 with `IX86ver1.mpq` instead of `ver-IX86-1.mpq`, and fetch it over BNFTP from
@@ -103,6 +109,8 @@ behind a LoadBalancer with Redis + Postgres backends; see [`deploy/chart`](deplo
 - Harden auth (OLS broken-SHA-1 password path) and version/checksum gating beyond the current gate.
 
 ## Trust model
-realmd is the authority. Auth is enforced by default (`permissive_auth` is opt-in for the trust-all
-dev path); accounts can auto-create on first logon. The version check is satisfied by the BNFTP MPQ
+realmd is the authority. Auth is enforced by default: an unknown name is refused, and so is an
+account without a password, until an operator sets one (`POST /admin/accounts/password`).
+`REALMD_PERMISSIVE_AUTH` is the opt-in trust-all dev path, where accounts auto-create on first
+logon. The version check is satisfied by the BNFTP MPQ
 + CheckRevision path. Password hardening (the OLS broken-SHA-1 path) is an ongoing pass.
