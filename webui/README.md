@@ -59,10 +59,21 @@ promote/demote other accounts from the Accounts tab (you can't demote yourself).
 realmd create-admin <name> [password]
 
 # or declaratively on boot (idempotent; great for a k8s Secret):
-REALMD_ADMIN_BOOTSTRAP=name:password   # password optional → SSO-only admin
+REALMD_ADMIN_BOOTSTRAP=name:password   # password optional → SSO-only admin (cannot log on in game)
 
 # or, once you have one admin, promote others from the Accounts tab / API:
 curl -b cookie -d '{"name":"bob","admin":true}' .../admin/accounts/admin
+```
+
+### Setting a password
+
+`POST /admin/accounts/password {"name","password"}` sets or resets an existing account's
+password. A strict realm (the default) refuses logon to an account that has none, so this is
+how one made by a permissive realm, or seeded without a password, gets its characters back.
+`GET /admin/accounts` lists `"password": false` for those.
+
+```sh
+curl -H "Authorization: Bearer $TOKEN" -d '{"name":"bob","password":"new-secret"}' .../admin/accounts/password
 ```
 
 > The health/admin port must **not** be public. Reach it via `kubectl port-forward`, or

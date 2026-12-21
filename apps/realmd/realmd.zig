@@ -160,15 +160,16 @@ pub fn run(init: std.process.Init.Minimal) !void {
     // The switches that decide who gets in, as they were actually read: a switch the operator
     // believes is off but is not has to show up in the first lines of the log, not in an account
     // somebody else logged into.
-    log.line("realmd", "auth: permissive_auth={} (unknown accounts {s}) admin_token={} admins={} sso_header={}", .{
+    log.line("realmd", "auth: permissive_auth={} (unknown accounts {s}, password-less accounts {s}) admin_token={} admins={} sso_header={}", .{
         cfg.permissive_auth,
         if (cfg.permissive_auth) "auto-register" else "rejected",
+        if (cfg.permissive_auth) "accept any password" else "refused",
         cfg.admin_token.len > 0,
         cfg.admins.len > 0,
         cfg.trusted_auth_header.len > 0,
     });
     if (cfg.permissive_auth)
-        log.line("realmd", "WARNING REALMD_PERMISSIVE_AUTH is on: unknown accounts auto-register without a password. Test realms only", .{});
+        log.line("realmd", "WARNING REALMD_PERMISSIVE_AUTH is on: anybody can log on as any account without a password. Test realms only", .{});
     // Graceful shutdown for k8s rolling updates + readiness gating.
     health.require_gs = cfg.require_gs;
     // Admin API + web UI (served on the health port under /admin/*). Enabled by any of:

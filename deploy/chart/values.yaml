@@ -45,8 +45,9 @@ gameAddr: ""
 # Don't take client traffic until a game server has published itself into redis.
 requireGS: true
 
-# Auto-register an UNKNOWN account password-less on logon instead of rejecting it. Passwords on
-# accounts that have one are verified either way. Convenience for a test realm; leave off otherwise.
+# Auto-register an UNKNOWN account password-less on logon instead of rejecting it, and let an
+# account without a password in whatever password is typed. Passwords on accounts that have one
+# are verified either way. Convenience for a test realm; leave off otherwise.
 permissiveAuth: false
 
 # Per-component container images.

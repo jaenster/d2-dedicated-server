@@ -113,6 +113,10 @@ readiness = stores reachable + a game server published + not draining), `REALMD_
 `/readyz` on ≥1 published game server), `REALMD_LOG_JSON` (JSON log lines),
 `REALMD_SHUTDOWN_GRACE_MS` (SIGTERM drain window before exit).
 
+Auth: strict by default. `REALMD_PERMISSIVE_AUTH` (test realms) auto-registers unknown names
+password-less and lets password-less accounts in with any password; strict refuses both. An
+operator gives a password-less account a password with `POST /admin/accounts/password`.
+
 Every on/off switch is off when unset, empty, `0`, `false` or `no` (any case) and on otherwise
 (`config.isOn`), so `REALMD_PERMISSIVE_AUTH=0` means strict.
 

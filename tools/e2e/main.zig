@@ -2975,6 +2975,128 @@ fn scBannerAd() Result {
     return .{ .name = name, .status = .pass, .msg = msg("ad 0x{x} '{s}' ({d}B body, stable id) clicks through to {s}", .{ ad.id, ad.filename, ad.body_len, click.url }) };
 }
 
+/// A realm told `REALMD_PERMISSIVE_AUTH=0` is strict. The switch used to be read by presence, so
+/// `=0` turned permissive auth ON: unknown names auto-registered password-less and every such
+/// account then took any password. Strict has to refuse unknown names, refuse password-less
+/// accounts (made while a realm was permissive) whatever password is typed, refuse to hand one to
+/// whoever "creates" it, and leave an operator a way to give it a password. Change-password is
+/// checked on the wire: 1 = changed, 0 = refused, which is how the 1.14d client reads it.
+fn scStrictAuth() Result {
+    const name = "strict_auth";
+    const bin = envOr("REALMD_BIN", "./zig-out/bin/realmd");
+    const data_dir = envOr("REALMD_DATA_DIR", "/tmp/e2e-realmd");
+    const acct = "OpenDoor";
+
+    // The harness realm is permissive: a bare logon there leaves a password-less account behind,
+    // which is exactly what a permissive (or misread) realm left in the operator's database.
+    {
+        var p = rc.RealmClient{};
+        defer p.close();
+        p.connectBnet() catch |e| return fail(name, "permissive connect {s}", .{@errorName(e)});
+        p.auth() catch |e| return fail(name, "permissive auth {s}", .{@errorName(e)});
+        p.login(acct) catch |e| return fail(name, "permissive auto-register {s}", .{@errorName(e)});
+    }
+
+    const envs = [_]EnvVar{
+        .{ .name = "REALMD_DATA_DIR", .value = data_dir },
+        .{ .name = "REALMD_INSTANCE", .value = "STRICT" },
+        .{ .name = "REALMD_PERMISSIVE_AUTH", .value = "0" }, // the operator's setting: off
+        .{ .name = "REALMD_ADMIN_TOKEN", .value = ADMIN_TOKEN },
+        .{ .name = "REALMD_BNET_PORT", .value = "18312" },
+        .{ .name = "REALMD_HEALTH_PORT", .value = "18318" },
+        .{ .name = "REALMD_GAME_PORT", .value = "0" },
+        .{ .name = "REALMD_GAME_ADDR", .value = "127.0.0.1" },
+    };
+    const pid = spawnRealmd(bin, &envs, 18312) catch |e| return fail(name, "spawn {s}", .{@errorName(e)});
+    defer {
+        _ = kill(pid, 15);
+        _ = waitpid(pid, null, 0);
+    }
+    const health: u16 = 18318;
+
+    // Each logon attempt on its own connection: a refused logon drops it.
+    const Try = struct {
+        fn logon(account: []const u8, password: []const u8) !u32 {
+            var c = rc.RealmClient{ .bnet_port = 18312, .d2cs_port = 18312 };
+            defer c.close();
+            try c.connectBnet();
+            try c.auth();
+            return c.loginPwResult(account, password);
+        }
+        fn change(account: []const u8, old: []const u8, new: []const u8) !u32 {
+            var c = rc.RealmClient{ .bnet_port = 18312, .d2cs_port = 18312 };
+            defer c.close();
+            try c.connectBnet();
+            try c.auth();
+            return c.changePassword(account, old, new);
+        }
+        fn create(account: []const u8, password: []const u8) !u32 {
+            var c = rc.RealmClient{ .bnet_port = 18312, .d2cs_port = 18312 };
+            defer c.close();
+            try c.connectBnet();
+            try c.auth();
+            return c.createAccount(account, password);
+        }
+    };
+
+    const unknown = Try.logon("NobodyHere", "x") catch |e| return fail(name, "unknown logon {s}", .{@errorName(e)});
+    if (unknown != 1) return fail(name, "unknown account logon result={d}, want 1 (no such account): =0 still reads as permissive", .{unknown});
+    const unknown_again = Try.logon("NobodyHere", "x") catch |e| return fail(name, "unknown logon 2 {s}", .{@errorName(e)});
+    if (unknown_again != 1) return fail(name, "second logon result={d}: the first one registered the name", .{unknown_again});
+
+    const no_pw = Try.logon(acct, "1") catch |e| return fail(name, "password-less logon {s}", .{@errorName(e)});
+    if (no_pw != 2) return fail(name, "password-less account took password '1' (result={d}), want 2", .{no_pw});
+
+    const claim = Try.create(acct, "mine") catch |e| return fail(name, "create {s}", .{@errorName(e)});
+    if (claim == 0) return fail(name, "CREATEACCOUNT2 handed the existing password-less account to a stranger", .{});
+    const claimed = Try.logon(acct, "mine") catch |e| return fail(name, "logon after claim {s}", .{@errorName(e)});
+    if (claimed != 2) return fail(name, "the claimed password works (result={d})", .{claimed});
+
+    // Change-password on a password-less account needs a logged-on connection, which strict
+    // refuses, so this is denied - and the denial must read as a denial to the client.
+    const denied = Try.change(acct, "", "hijack") catch |e| return fail(name, "change on password-less {s}", .{@errorName(e)});
+    if (denied != 0) return fail(name, "change-password on a password-less account answered {d}, want 0", .{denied});
+
+    // The operator's way out. The buffer holds the whole account listing of a full run.
+    var rx: [65536]u8 = undefined;
+    const no_tok = net.httpRequest(health, "POST", "/admin/accounts/password", "", "{\"name\":\"OpenDoor\",\"password\":\"secret\"}", &rx) catch |e| return fail(name, "noauth {s}", .{@errorName(e)});
+    if (no_tok.status != 401) return fail(name, "set password without a token: status={d} want 401", .{no_tok.status});
+    const missing = net.httpRequest(health, "POST", "/admin/accounts/password", ADMIN_TOKEN, "{\"name\":\"NobodyHere\",\"password\":\"secret\"}", &rx) catch |e| return fail(name, "missing {s}", .{@errorName(e)});
+    if (missing.status != 404) return fail(name, "set password on no account: status={d} want 404", .{missing.status});
+    const empty = net.httpRequest(health, "POST", "/admin/accounts/password", ADMIN_TOKEN, "{\"name\":\"OpenDoor\",\"password\":\"\"}", &rx) catch |e| return fail(name, "empty {s}", .{@errorName(e)});
+    if (empty.status != 400) return fail(name, "empty password: status={d} want 400", .{empty.status});
+    const get = net.httpRequest(health, "GET", "/admin/accounts/password", ADMIN_TOKEN, "", &rx) catch |e| return fail(name, "get {s}", .{@errorName(e)});
+    if (get.status != 405) return fail(name, "GET set-password: status={d} want 405", .{get.status});
+
+    const before = net.httpRequest(health, "GET", "/admin/accounts", ADMIN_TOKEN, "", &rx) catch |e| return fail(name, "list {s}", .{@errorName(e)});
+    if (std.mem.indexOf(u8, before.body, "\"name\":\"OpenDoor\",\"admin\":false,\"chat_op\":false,\"password\":false") == null)
+        return fail(name, "listing does not show OpenDoor as password-less: {s}", .{before.body});
+
+    const set = net.httpRequest(health, "POST", "/admin/accounts/password", ADMIN_TOKEN, "{\"name\":\"OpenDoor\",\"password\":\"secret\"}", &rx) catch |e| return fail(name, "set {s}", .{@errorName(e)});
+    if (set.status != 200) return fail(name, "set password: status={d} body={s}", .{ set.status, set.body });
+
+    const after = net.httpRequest(health, "GET", "/admin/accounts", ADMIN_TOKEN, "", &rx) catch |e| return fail(name, "list 2 {s}", .{@errorName(e)});
+    if (std.mem.indexOf(u8, after.body, "\"name\":\"OpenDoor\",\"admin\":false,\"chat_op\":false,\"password\":true") == null)
+        return fail(name, "listing does not show the new password: {s}", .{after.body});
+
+    const wrong = Try.logon(acct, "1") catch |e| return fail(name, "wrong logon {s}", .{@errorName(e)});
+    if (wrong != 2) return fail(name, "wrong password after reset: result={d} want 2", .{wrong});
+    const right = Try.logon(acct, "secret") catch |e| return fail(name, "right logon {s}", .{@errorName(e)});
+    if (right != 0) return fail(name, "the operator's password does not log on: result={d}", .{right});
+
+    // SID_CHANGEPASSWORD on the wire.
+    const bad_old = Try.change(acct, "notit", "other") catch |e| return fail(name, "change wrong old {s}", .{@errorName(e)});
+    if (bad_old != 0) return fail(name, "change with the wrong old password answered {d}, want 0 (refused)", .{bad_old});
+    const changed = Try.change(acct, "secret", "newpw") catch |e| return fail(name, "change {s}", .{@errorName(e)});
+    if (changed != 1) return fail(name, "a successful change answered {d}; the client shows anything but 1 as failed", .{changed});
+    const old_gone = Try.logon(acct, "secret") catch |e| return fail(name, "old logon {s}", .{@errorName(e)});
+    if (old_gone != 2) return fail(name, "the old password still logs on: result={d}", .{old_gone});
+    const new_in = Try.logon(acct, "newpw") catch |e| return fail(name, "new logon {s}", .{@errorName(e)});
+    if (new_in != 0) return fail(name, "the new password does not log on: result={d}", .{new_in});
+
+    return .{ .name = name, .status = .pass, .msg = msg("PERMISSIVE_AUTH=0 strict: unknown -> 1, password-less -> 2 and unclaimable, admin set-password, CHANGEPASSWORD 1/0", .{}) };
+}
+
 /// Friends must outlive the process that heard about them (the list used to be in-memory,
 /// so restarts silently emptied it). A second realmd over the same data dir is a stronger
 /// test than a restart: its table is empty and it never saw the /f add, so it can only list
@@ -4215,6 +4337,7 @@ pub fn main() !void {
         only("scChatAcrossInstances", scChatAcrossInstances),
         only("scModeration", scModeration),
         only("scMultiInstance", scMultiInstance),
+        only("scStrictAuth", scStrictAuth),
     };
 
     if (child) |pid| {

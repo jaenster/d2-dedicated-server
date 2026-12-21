@@ -359,6 +359,9 @@ pub fn handle(fd: net.Socket, method: []const u8, path: []const u8, req: []const
     } else if (std.mem.eql(u8, p, "/admin/accounts/delete")) {
         if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
         return accountsDelete(fd, req, auth.?.name);
+    } else if (std.mem.eql(u8, p, "/admin/accounts/password")) {
+        if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
+        return setPasswordEndpoint(fd, req, auth.?.name);
     } else if (std.mem.eql(u8, p, "/admin/accounts/admin")) {
         if (!is_post) return respond(fd, method_not_allowed, "{\"error\":\"method not allowed\"}");
         return setAdminEndpoint(fd, req, auth.?.name);
@@ -538,11 +541,12 @@ fn accountsList(fd: net.Socket) void {
         // ban still lists (with banned false) so the page can say who was banned and why.
         var ub: [24]u8 = undefined;
         const until = if (f.ban_until) |u| (std.mem.print(&ub, "{d}", .{u}) catch "null") else "null";
-        const seg = std.mem.print(buf[w..], "{s}{{\"name\":\"{s}\",\"admin\":{},\"chat_op\":{},\"banned\":{},\"ban_until\":{s},\"ban_reason\":\"{s}\"}}", .{
+        const seg = std.mem.print(buf[w..], "{s}{{\"name\":\"{s}\",\"admin\":{},\"chat_op\":{},\"password\":{},\"banned\":{},\"ban_until\":{s},\"ban_reason\":\"{s}\"}}", .{
             if (i == 0) "" else ",",
             name,
             f.admin,
             f.chat_op,
+            f.password,
             store.banActive(f.ban_until, now),
             until,
             jsonEscape(&eb, rb[0..rl]),
@@ -741,6 +745,24 @@ fn accountsDelete(fd: net.Socket, req: []const u8, caller: []const u8) void {
     if (!store.accountExists(name)) return respond(fd, not_found, "{\"error\":\"no such account\"}");
     if (!store.deleteAccount(name)) return respond(fd, conflict, "{\"error\":\"delete failed\"}");
     respond(fd, ok, "{\"deleted\":true}");
+}
+
+// POST /admin/accounts/password {"name","password"} - set or reset an existing account's
+// password. The way out for an account without one: a strict realm refuses those at logon, and
+// the client's own change-password needs the old one (or an open logon, which strict refuses),
+// so without this the account and its characters stay locked until somebody edits the database.
+fn setPasswordEndpoint(fd: net.Socket, req: []const u8, caller: []const u8) void {
+    const body = bodyOf(req);
+    const name = jsonStr(body, "name") orelse return respond(fd, bad_request, "{\"error\":\"missing name\"}");
+    if (name.len == 0) return respond(fd, bad_request, "{\"error\":\"missing name\"}");
+    const password = jsonStr(body, "password") orelse return respond(fd, bad_request, "{\"error\":\"missing password\"}");
+    // Empty would store the hash of "", which is a password anybody can type.
+    if (password.len == 0) return respond(fd, bad_request, "{\"error\":\"empty password\"}");
+    if (!store.accountExists(name)) return respond(fd, not_found, "{\"error\":\"no such account\"}");
+    if (!store.setAccountPassword(name, xsha1.passwordHash(password)))
+        return respond(fd, server_error, "{\"error\":\"update failed\"}");
+    log.line("admin", "password set by {s}: {s}", .{ caller, name });
+    respond(fd, ok, "{\"password\":true}");
 }
 
 // POST /admin/accounts/admin {"name","admin":bool} — promote/demote an account's web-UI
