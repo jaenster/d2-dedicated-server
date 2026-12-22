@@ -723,8 +723,8 @@ fn onCreateAccount(c: *Conn, tag: []const u8, body: []const u8, legacy: bool) vo
     var r = proto.Reader.init(body);
     var pwhash: [20]u8 = undefined;
     @memcpy(&pwhash, r.take20());
+    // Only a logon sets the connection's account.
     const acct = r.getStr();
-    c.setAccount(acct);
 
     // An extension gets to refuse the name before it exists — reserved names, an invite-only
     // realm, an external registry that has to be the one issuing accounts. Refusal is reported as
