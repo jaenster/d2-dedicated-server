@@ -1372,7 +1372,15 @@ test "loop: a client that stops reading loses its session after stall_ms, not be
     // Parked again and never drained: the session goes and its buffer with it.
     r.g.stall_ms = 150;
     try fill(&r, s.conn, s.gs, &chunk);
-    try r.untilActive(0, r.g.stall_ms * 4);
+    // The GS keeps sending: the kernel may still grow the client's receive buffer and take what was
+    // parked, and with nothing behind it the session would then be idle, not stalled.
+    const end = nowMs() + TestRig.WAIT_MS;
+    while (r.g.n_active != 0) {
+        if (nowMs() > end) return error.TimedOut;
+        _ = write(s.gs, &chunk, chunk.len);
+        r.tick();
+        r.g.compactClosed();
+    }
     try std.testing.expectEqual(POOL_N, r.g.pool_top);
 }
 
