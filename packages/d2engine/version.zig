@@ -143,9 +143,9 @@ pub const Spec = struct {
     /// Non-null when this build's game-data object must be taken from D2Client rather than built.
     client_game_data: ?ClientGameData = null,
     /// Whether `fpLeaveGame`'s stack arguments are known to carry the character name (6th) and the
-    /// account (11th), read off this build's own call sites. The count alone does not say it: 1.13c
-    /// pushes 18 in an order nobody has mapped. Off, a host does not report the leave from the
-    /// engine and the game's close frees the seat instead.
+    /// account (11th), read off this build's own call sites. The count alone does not say it: 1.14d
+    /// pushes 18 like 1.13c, in an order nobody has mapped. Off, a host does not report the leave
+    /// from the engine and the game's close frees the seat instead.
     leave_game_names: bool = false,
 
     /// Whether a host reports who is in its games (ENTER, then PRESENT on a timer) at all. Only
@@ -280,6 +280,11 @@ pub fn spec(comptime v: Version) Spec {
             .lang = .{ .strtable_init = 10008 },
             .net = .{ .initialize = 10005, .set_max_clients = 10022, .set_hacklist = 10012 },
             .stack_args = callbacks.v113c,
+            // fpLeaveGame @0x6fc6bb75 and @0x6fc6bcb5 (the second the no-game path): eighteen
+            // pushes, the name still client+0x0d (6th) and the account client+0x1d (11th); ECX is
+            // client+0x68 and EDX the game id. fpEnterGame @0x6fc4db95 keeps ECX = game id,
+            // EDX = client+0x0d, then class and level.
+            .leave_game_names = true,
             .callback_tail = true,
         },
         // 1.14d is the monolith: no DLLs to load, and it grew the callback table past 0x40.
@@ -295,8 +300,8 @@ pub fn spec(comptime v: Version) Spec {
 }
 
 test "only a build that can report a leave reports who entered" {
-    inline for (.{ Version.v107, Version.v108, Version.v109d }) |v| try std.testing.expect(spec(v).reportsPresence());
-    inline for (.{ Version.v106b, Version.v109b, Version.v110f, Version.v113c }) |v| try std.testing.expect(!spec(v).reportsPresence());
+    inline for (.{ Version.v107, Version.v108, Version.v109d, Version.v113c }) |v| try std.testing.expect(spec(v).reportsPresence());
+    inline for (.{ Version.v106b, Version.v109b, Version.v110f }) |v| try std.testing.expect(!spec(v).reportsPresence());
 }
 
 test "version spelling round-trips both ways" {
